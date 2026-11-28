@@ -8249,6 +8249,8 @@ bool moe_cache_get_stats(int64_t * hits, int64_t * misses, int64_t * arena_bytes
 // Measured: `mul_mat_vec_q_moe<(ggml_type)20,2,false>` faulting on a just-freed arena during a
 // concurrent prefill.  Synchronize every device that owns a table before releasing anything.  This is a
 // rare, exceptional path (an allocation already failed), so the sync cost is irrelevant.
+static void cold_stage_free_device_locked(int d);
+
 static void moe_cache_sync_devices_locked() {
     std::vector<int> devs;
     for (const table_t & t : g_tables) {
@@ -8266,6 +8268,7 @@ static void moe_cache_sync_devices_locked() {
     for (int d : devs) {
         device_guard dg(d);
         (void) cudaDeviceSynchronize();
+        cold_stage_free_device_locked(d);
     }
     for (table_t & t : g_tables) {
         t.adapt_pending.clear();
@@ -13679,6 +13682,200 @@ bool moe_cache_remap_dev(const ggml_tensor * weight, const ggml_tensor * weight_
     b.n_tok  = n_tok;
     b.pending.assign(job_id + 1, job_id + n_jobs);
     return publish();
+}
+
+// Coalesced PCIe staging ring for cold misses (Rank 3)
+static constexpr int MOE_COLD_STAGE_SLOTS = 16;
+
+struct cold_stage_ring_t {
+    void *       buf          = nullptr;
+    size_t       slot_bytes   = 0;
+    int32_t *    stage_ids    = nullptr;   // MOE_COLD_STAGE_SLOTS ints
+    int32_t *    stage_count  = nullptr;   // 1 int
+    cudaStream_t stage_stream = nullptr;
+    cudaEvent_t  ev_in        = nullptr;
+    cudaEvent_t  ev_out       = nullptr;
+    bool         failed       = false;
+};
+static cold_stage_ring_t g_cold_stage[GGML_CUDA_MAX_DEVICES];
+static bool              g_cold_stage_on = [] {
+    const char * e = getenv("MOE_COLD_STAGE");
+    return e == nullptr || atoi(e) != 0;
+}();
+
+static void cold_stage_free_device_locked(int d) {
+    if (d < 0 || d >= GGML_CUDA_MAX_DEVICES) {
+        return;
+    }
+    cold_stage_ring_t & r = g_cold_stage[d];
+    if (r.buf == nullptr && r.stage_ids == nullptr && r.stage_stream == nullptr) {
+        return;
+    }
+    device_guard dg(d);
+    if (r.buf != nullptr)          { (void) cudaFree(r.buf); }
+    if (r.stage_ids != nullptr)    { (void) cudaFree(r.stage_ids); }
+    if (r.stage_count != nullptr)  { (void) cudaFree(r.stage_count); }
+    if (r.stage_stream != nullptr) { (void) cudaStreamDestroy(r.stage_stream); }
+    if (r.ev_in != nullptr)        { (void) cudaEventDestroy(r.ev_in); }
+    if (r.ev_out != nullptr)       { (void) cudaEventDestroy(r.ev_out); }
+    (void) cudaGetLastError();
+    r = cold_stage_ring_t{};
+}
+
+static __global__ void cold_stage_plan_kernel(
+        const int32_t * __restrict__ ids,
+        uint32_t nchannels_dst, uint32_t ncols_dst, uint32_t ids_stride,
+        int32_t n_res_cold,
+        int32_t * __restrict__ stage_ids,
+        int32_t * __restrict__ stage_count) {
+    if (threadIdx.x != 0) {
+        return;
+    }
+    int32_t cnt = 0;
+    for (int i = 0; i < MOE_COLD_STAGE_SLOTS; i++) {
+        stage_ids[i] = -1;
+    }
+    for (uint32_t tok = 0; tok < ncols_dst; tok++) {
+        for (uint32_t ch = 0; ch < nchannels_dst; ch++) {
+            const int32_t raw = ids[ch + tok * ids_stride];
+            if (raw >= n_res_cold) {
+                const int32_t cid = raw - n_res_cold;
+                bool dup = false;
+                for (int k = 0; k < cnt; k++) {
+                    if (stage_ids[k] == cid) {
+                        dup = true;
+                        break;
+                    }
+                }
+                if (!dup && cnt < MOE_COLD_STAGE_SLOTS) {
+                    stage_ids[cnt++] = cid;
+                }
+            }
+        }
+    }
+    *stage_count = cnt;
+}
+
+static __global__ void cold_stage_copy_kernel(
+        char * __restrict__ dst_base,
+        const char * __restrict__ cold_base,
+        const int32_t * __restrict__ stage_ids,
+        const int32_t * __restrict__ stage_count,
+        size_t cold_channel_bytes,
+        size_t expert_bytes) {
+    const int slot = blockIdx.x;
+    if (slot >= *stage_count) {
+        return;
+    }
+    const int32_t cid = stage_ids[slot];
+    if (cid < 0) {
+        return;
+    }
+    const char * src = cold_base + (size_t) cid * cold_channel_bytes;
+    char *       dst = dst_base + (size_t) slot * expert_bytes;
+    if ((((uintptr_t) src | (uintptr_t) dst | expert_bytes) & 15u) == 0) {
+        const size_t n16 = expert_bytes / sizeof(uint4);
+        const uint4 * s4 = (const uint4 *) src;
+        uint4 *       d4 = (uint4 *) dst;
+        for (size_t i = threadIdx.x; i < n16; i += blockDim.x) {
+            d4[i] = s4[i];
+        }
+    } else if ((((uintptr_t) src | (uintptr_t) dst | expert_bytes) & 3u) == 0) {
+        const size_t n4 = expert_bytes / sizeof(uint32_t);
+        const uint32_t * s4 = (const uint32_t *) src;
+        uint32_t *       d4 = (uint32_t *) dst;
+        for (size_t i = threadIdx.x; i < n4; i += blockDim.x) {
+            d4[i] = s4[i];
+        }
+    } else {
+        for (size_t i = threadIdx.x; i < expert_bytes; i += blockDim.x) {
+            dst[i] = src[i];
+        }
+    }
+}
+
+bool moe_cache_stage_cold_begin(
+        int device, const int32_t * ids, uint32_t nchannels_dst, uint32_t ncols_dst,
+        uint32_t ids_stride, const void * cold_base, int64_t n_res_cold, size_t cold_channel_bytes,
+        size_t expert_bytes, void * compute_stream,
+        void ** out_stage_base, const int32_t ** out_stage_ids, void ** out_ev_ready) {
+    if (!g_enabled || !g_cold_uva || !g_cold_stage_on || cold_base == nullptr || ids == nullptr ||
+        compute_stream == nullptr || expert_bytes == 0 ||
+        device < 0 || device >= GGML_CUDA_MAX_DEVICES) {
+        return false;
+    }
+    const cudaStream_t cs = (cudaStream_t) compute_stream;
+#if defined(GGML_USE_HIP)
+    hipStreamCaptureStatus cap = hipStreamCaptureStatusNone;
+    const bool capturing = (hipStreamIsCapturing(cs, &cap) == hipSuccess && cap != hipStreamCaptureStatusNone);
+#else
+    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+    const bool capturing = (cudaStreamIsCapturing(cs, &cap) == cudaSuccess && cap != cudaStreamCaptureStatusNone);
+#endif
+    std::lock_guard<std::mutex> lock(g_mutex);
+    cold_stage_ring_t & r = g_cold_stage[device];
+    if (r.failed) {
+        return false;
+    }
+    if (capturing && (r.stage_stream == nullptr || r.buf == nullptr || r.slot_bytes < expert_bytes)) {
+        return false;
+    }
+    device_guard dg(device);
+    if (r.stage_stream == nullptr) {
+        if (cudaStreamCreateWithFlags(&r.stage_stream, cudaStreamNonBlocking) != cudaSuccess ||
+            cudaEventCreateWithFlags(&r.ev_in, cudaEventDisableTiming) != cudaSuccess ||
+            cudaEventCreateWithFlags(&r.ev_out, cudaEventDisableTiming) != cudaSuccess ||
+            cudaMalloc((void **) &r.stage_ids, MOE_COLD_STAGE_SLOTS * sizeof(int32_t)) != cudaSuccess ||
+            cudaMalloc((void **) &r.stage_count, sizeof(int32_t)) != cudaSuccess) {
+            (void) cudaGetLastError();
+            r.failed = true;
+            cold_stage_free_device_locked(device);
+            g_cold_stage[device].failed = true;
+            return false;
+        }
+    }
+    if (r.buf == nullptr || r.slot_bytes < expert_bytes) {
+        if (r.buf != nullptr) {
+            (void) cudaDeviceSynchronize();
+            (void) cudaFree(r.buf);
+            r.buf = nullptr;
+        }
+        const size_t need = (size_t) MOE_COLD_STAGE_SLOTS * expert_bytes;
+        if (cudaMalloc(&r.buf, need) != cudaSuccess) {
+            (void) cudaGetLastError();
+            r.slot_bytes = 0;
+            r.failed = true;
+            return false;
+        }
+        r.slot_bytes = expert_bytes;
+    }
+    cudaStream_t stage_s = cs;
+    if (!capturing) {
+        if (cudaEventRecord(r.ev_in, cs) != cudaSuccess ||
+            cudaStreamWaitEvent(r.stage_stream, r.ev_in, 0) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return false;
+        }
+        stage_s = r.stage_stream;
+    }
+    cold_stage_plan_kernel<<<1, 32, 0, stage_s>>>(
+            ids, nchannels_dst, ncols_dst, ids_stride, (int32_t) n_res_cold,
+            r.stage_ids, r.stage_count);
+    cold_stage_copy_kernel<<<MOE_COLD_STAGE_SLOTS, 256, 0, stage_s>>>(
+            (char *) r.buf, (const char *) cold_base, r.stage_ids, r.stage_count,
+            cold_channel_bytes, expert_bytes);
+    if (!capturing) {
+        if (cudaEventRecord(r.ev_out, stage_s) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return false;
+        }
+        *out_ev_ready = (void *) r.ev_out;
+    } else {
+        *out_ev_ready = nullptr;
+    }
+    *out_stage_base = r.buf;
+    *out_stage_ids  = r.stage_ids;
+    return true;
 }
 
 bool moe_cache_get_cold(const void * arena, void ** cold_base, int64_t * n_res,

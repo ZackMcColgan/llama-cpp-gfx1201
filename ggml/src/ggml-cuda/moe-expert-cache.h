@@ -535,6 +535,15 @@ enum moe_cache_serve_status moe_cache_fusion_launched(enum moe_cache_serve_statu
 bool moe_cache_get_cold(const void * arena, void ** cold_base, int64_t * n_res,
                         size_t * cold_channel_bytes, size_t * cold_row_bytes);
 
+// Coalesced PCIe staging ring for cold misses: plans up to 16 distinct cold experts from `ids`,
+// launches a coalesced uint4 copy into a per-device VRAM staging ring on `stage_stream` (overlapped
+// with VRAM-hit compute on `compute_stream`), and returns the device pointers + completion event.
+bool moe_cache_stage_cold_begin(
+        int device, const int32_t * ids, uint32_t nchannels_dst, uint32_t ncols_dst,
+        uint32_t ids_stride, const void * cold_base, int64_t n_res_cold, size_t cold_channel_bytes,
+        size_t expert_bytes, void * compute_stream,
+        void ** out_stage_base, const int32_t ** out_stage_ids, void ** out_ev_ready);
+
 void moe_cache_init(int device);   // lazy, per device; safe to call repeatedly
 void moe_cache_selftest();         // synthetic arena fill/verify
 void moe_cache_report();           // hit/miss/fill/eviction summary

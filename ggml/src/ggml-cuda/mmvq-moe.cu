@@ -17,7 +17,7 @@
 // kernel is the one that keeps the band on a single accumulation order (see the has_ids branch in
 // mul_mat_vec_q_switch_ncols_dst), so its launch bound must cover the band rather than the per-type
 // cap -- otherwise a launch with ncols_dst > cap fails outright.
-template <ggml_type type, int c_rows_per_block, bool has_fusion = false>
+template <ggml_type type, int c_rows_per_block, bool has_fusion = false, int cold_pass = 0>
 __launch_bounds__(MMVQ_MOE_MAX_BATCH_SIZE*ggml_cuda_get_physical_warp_size(), 1)
 static __global__ void mul_mat_vec_q_moe(
         const void * vx_ptr, const void * vy_ptr, const int32_t * ids_ptr, const ggml_cuda_mm_fusion_args_device fusion,
@@ -29,7 +29,8 @@ static __global__ void mul_mat_vec_q_moe(
         const void * cold_base, const uint32_t n_res_cold,
         const uint32_t cold_channel_stride, const uint32_t cold_row_stride,
         const void * cold_gate_base, const uint32_t cold_gate_n_res,
-        const uint32_t cold_gate_channel_stride, const uint32_t cold_gate_row_stride) {
+        const uint32_t cold_gate_channel_stride, const uint32_t cold_gate_row_stride,
+        const void * stage_base = nullptr, const int32_t * stage_ids = nullptr) {
     const void    * GGML_CUDA_RESTRICT vx  = vx_ptr;
     const void    * GGML_CUDA_RESTRICT vy  = vy_ptr;
     const int32_t * GGML_CUDA_RESTRICT ids = ids_ptr;
@@ -110,13 +111,35 @@ static __global__ void mul_mat_vec_q_moe(
     // uses the host pitch.  The default (cold_base == nullptr, n_res_cold == 0) leaves the resident-only
     // 1a contract untouched.
     const bool     cold      = !shared_expert && cold_base != nullptr && channel_x_raw >= n_res_cold;
-    const void *   vx_use    = cold ? cold_base : vx;
-    const uint32_t channel_x = shared_expert ? 0u : (cold ? (channel_x_raw - n_res_cold) : channel_x_raw);
-    const uint32_t stride_channel_x_use = cold ? cold_channel_stride : stride_channel_x;
-    const uint32_t stride_row_x_use     = (cold && cold_row_stride != 0) ? cold_row_stride : stride_row_x;
     // The fused gate lane is a SEPARATE expert table with its own host geometry (same raw routing id,
     // but its own slot count and pinned host master), so resolve it independently of the up lane.
     const bool     gate_cold        = !shared_expert && cold_gate_base != nullptr && channel_x_raw >= cold_gate_n_res;
+    if constexpr (cold_pass == 1) {
+        if (cold || gate_cold) {
+            return;
+        }
+    } else if constexpr (cold_pass == 2) {
+        if (!cold && !gate_cold) {
+            return;
+        }
+    }
+    const void *   vx_use    = cold ? cold_base : vx;
+    uint32_t       channel_x = shared_expert ? 0u : (cold ? (channel_x_raw - n_res_cold) : channel_x_raw);
+    uint32_t       stride_channel_x_use = cold ? cold_channel_stride : stride_channel_x;
+    uint32_t       stride_row_x_use     = (cold && cold_row_stride != 0) ? cold_row_stride : stride_row_x;
+    if constexpr (cold_pass == 2) {
+        if (cold && stage_base != nullptr && stage_ids != nullptr) {
+            for (int s = 0; s < 16; ++s) {
+                if (stage_ids[s] == (int32_t) channel_x) {
+                    vx_use = stage_base;
+                    channel_x = (uint32_t) s;
+                    stride_channel_x_use = stride_channel_x;
+                    stride_row_x_use = stride_row_x;
+                    break;
+                }
+            }
+        }
+    }
     const void *   vgate_use        = gate_cold ? cold_gate_base : vgate;
     const uint32_t gate_channel_x   = shared_expert ? 0u : (gate_cold ? (channel_x_raw - cold_gate_n_res) : channel_x_raw);
     const uint32_t gate_channel_x_st = gate_cold ? cold_gate_channel_stride : stride_channel_x;
@@ -476,22 +499,48 @@ void mul_mat_vec_q_moe_launch(
     ggml_cuda_mm_fusion_args_device fusion_k = fusion;
     fusion_k.moe_rows_abreast = rows_abreast_on && GGML_CUDA_CC_IS_RDNA2(ggml_cuda_info().devices[dev].cc);
 
-    const auto launch = [&](auto rpb_c, auto fusion_c) {
+    void *          stage_base = nullptr;
+    const int32_t * stage_ids  = nullptr;
+    void *          ev_stage   = nullptr;
+    const bool      use_stage  = cold_base != nullptr && cold_row_bytes == 0 && fusion.gate == nullptr &&
+        moe_cache_stage_cold_begin(dev, ids, (uint32_t) nchannels_dst, ncols_dst, ids_stride,
+            cold_base, n_res_cold, cold_channel_bytes, (size_t) stride_channel_x * ts,
+            (void *) stream, &stage_base, &stage_ids, &ev_stage);
+
+    const auto launch = [&](auto rpb_c, auto fusion_c, auto pass_c) {
         constexpr int  RPB   = decltype(rpb_c)::value;
         constexpr bool CFUSE = decltype(fusion_c)::value;
-        ggml_cuda_kernel_launch(mul_mat_vec_q_moe<type, RPB, CFUSE>, launch_params,
+        constexpr int  CPASS = decltype(pass_c)::value;
+        ggml_cuda_kernel_launch(mul_mat_vec_q_moe<type, RPB, CFUSE, CPASS>, launch_params,
             vx, vy, ids, fusion_k, dst, ncols_x, nchannels_y, nrows_x,
             stride_row_x, stride_col_y, stride_col_dst,
             stride_channel_x, stride_channel_y, stride_channel_dst,
             ncols_dst, ids_stride, nchannels_dst,
             cold_base, (uint32_t) n_res_cold, cold_channel_stride, cold_row_stride,
-            cold_gate_base, (uint32_t) cold_gate_n_res, cold_gate_channel_stride, cold_gate_row_stride);
+            cold_gate_base, (uint32_t) cold_gate_n_res, cold_gate_channel_stride, cold_gate_row_stride,
+            stage_base, stage_ids);
     };
     const auto launch_rpb = [&](auto rpb_c) {
-        if (has_fusion) {
-            launch(rpb_c, std::true_type{});
+        if (use_stage) {
+            if (has_fusion) {
+                launch(rpb_c, std::true_type{},  std::integral_constant<int, 1>{});
+                if (ev_stage != nullptr) {
+                    (void) cudaStreamWaitEvent(stream, (cudaEvent_t) ev_stage, 0);
+                }
+                launch(rpb_c, std::true_type{},  std::integral_constant<int, 2>{});
+            } else {
+                launch(rpb_c, std::false_type{}, std::integral_constant<int, 1>{});
+                if (ev_stage != nullptr) {
+                    (void) cudaStreamWaitEvent(stream, (cudaEvent_t) ev_stage, 0);
+                }
+                launch(rpb_c, std::false_type{}, std::integral_constant<int, 2>{});
+            }
         } else {
-            launch(rpb_c, std::false_type{});
+            if (has_fusion) {
+                launch(rpb_c, std::true_type{},  std::integral_constant<int, 0>{});
+            } else {
+                launch(rpb_c, std::false_type{}, std::integral_constant<int, 0>{});
+            }
         }
     };
     switch (rpb) {
