@@ -114,11 +114,22 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn(
     }
 
     const int64_t D = S_v * S_v * H_v;
-    const int64_t K = cparams.n_rs_seq + 1;
+    const bool zero_snap = llama_gdn_zero_snap() && cparams.n_rs_seq > 0;
+    const int64_t K = zero_snap ? 1 : (cparams.n_rs_seq + 1);
 
     // the GDN op only snapshots the per-token states (slots 0..n_seq_tokens-1), so a rollback that
-    // removes the whole batch needs the pre-batch state: keep it in slot n_seq_tokens when it fits
-    if (0 < n_seq_tokens && n_seq_tokens < K) {
+    // removes the whole batch needs the pre-batch state: keep it in slot n_seq_tokens when it fits.
+    // In zero-snapshot replay mode (LLAMA_GDN_ZERO_SNAP=1), only save pre-batch state s into slot 1
+    // for verify batches (1 < n_seq_tokens <= n_rs_batch) and run GDN with K=1 (no intermediate snapshots).
+    if (zero_snap) {
+        if (1 < n_seq_tokens && n_seq_tokens <= cparams.n_rs_batch) {
+            const size_t pre_row_size = hparams.n_embd_s() * ggml_element_size(ssm_states_all);
+            ggml_tensor * pre_src = ggml_reshape_2d(ctx0, s, D, n_seqs);
+            ggml_tensor * pre_dst = ggml_view_2d(ctx0, ssm_states_all, D, n_seqs,
+                    ssm_states_all->nb[1], ((size_t) 1 * mem_size + kv_head) * pre_row_size);
+            ggml_build_forward_expand(gf, ggml_cpy(ctx0, pre_src, pre_dst));
+        }
+    } else if (0 < n_seq_tokens && n_seq_tokens < K) {
         const size_t pre_row_size = hparams.n_embd_s() * ggml_element_size(ssm_states_all);
         ggml_tensor * pre_src = ggml_reshape_2d(ctx0, s, D, n_seqs);
         ggml_tensor * pre_dst = ggml_view_2d(ctx0, ssm_states_all, D, n_seqs,

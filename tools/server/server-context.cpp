@@ -316,6 +316,8 @@ struct server_slot {
     // n_tokens of the context checkpoint this task restored, while nothing has been decoded since (-1: none)
     int64_t n_tokens_ckpt_restored = -1;
     bool spec_is_replay = false;
+    llama_pos spec_pre_pos = -1;
+    size_t spec_pre_n_tokens = 0;
     std::mt19937 spec_synth_rng;
 
     // TODO: move members that belong to the task (such as `generated`, `has_new_line`) to task_results_state
@@ -4598,9 +4600,19 @@ private:
             }
 
             if (!draft.empty()) {
+                const bool zero_snap_rs =
+                    ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS &&
+                    llama_n_rs_seq(ctx_tgt) == 1 &&
+                    draft.size() < llama_n_rs_batch(ctx_tgt);
+
+                if (zero_snap_rs) {
+                    slot.spec_pre_pos      = slot.prompt.n_tokens() > 0 ? (llama_pos) slot.prompt.n_tokens() - 1 : -1;
+                    slot.spec_pre_n_tokens = slot.prompt.n_tokens();
+                }
+
                 const bool use_ckpt_tgt =
                     ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
-                   (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && draft.size() > llama_n_rs_seq(ctx_tgt));
+                   (!zero_snap_rs && ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && draft.size() > llama_n_rs_seq(ctx_tgt));
 
                 const bool use_ckpt_dft =
                    (ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && draft.size() > llama_n_rs_seq(ctx_dft));
@@ -5731,13 +5743,35 @@ private:
 
                 const uint32_t n_rollback = slot.spec_draft.size() + 1 - accepted.size();
 
+                const bool zero_snap_rs =
+                    ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS &&
+                    llama_n_rs_seq(slot.ctx_tgt) == 1 &&
+                    n_draft < llama_n_rs_batch(slot.ctx_tgt);
+
                 // the recurrent snapshots are only guaranteed for batches of up to n_rs_seq + 1 tokens, so a longer draft uses its checkpoint
                 const bool use_ckpt_tgt =
                     ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
-                    (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && n_draft > llama_n_rs_seq(ctx_tgt));
+                    (!zero_snap_rs && ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && n_draft > llama_n_rs_seq(ctx_tgt));
 
                 // check for partial draft acceptance
                 if (n_rollback > 0) {
+                    if (zero_snap_rs && !use_ckpt_tgt) {
+                        if (trace > 0) {
+                            SLT_INF(slot, "accepted %2zu/%2zu draft tokens (zero-snap GDN replay)\n", accepted.size() - 1, slot.spec_draft.size());
+                        }
+                        common_speculative_accept_partial(spec.get(), slot.id, accepted.size() - 1);
+
+                        slot.spec_is_replay = true;
+                        slot.spec_draft = std::move(accepted);
+
+                        slot.mem.seq_rm(slot.id, slot.spec_pre_pos + 1, -1);
+                        if (slot.ctx_dft) {
+                            llama_memory_seq_rm(llama_get_memory(slot.ctx_dft), slot.id, slot.spec_pre_pos + 1, -1);
+                        }
+                        slot.prompt.tokens.keep_first(slot.spec_pre_n_tokens);
+                        common_sampler_copy(smpl_save.get(), slot.smpl.get());
+                        return;
+                    }
                     if (use_ckpt_tgt) {
                         if (trace > 0) {
                             SLT_INF(slot, "accepted %2zu/%2zu draft tokens (restore checkpoint)\n", accepted.size() - 1, slot.spec_draft.size());

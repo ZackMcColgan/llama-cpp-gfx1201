@@ -3446,9 +3446,13 @@ ggml_tensor * llama_model_qwen4exp::graph::build_conv_state_at(
     const uint32_t mem_size = mctx_cur->get_size();
 
     const int64_t n_slots = (int64_t) cparams.n_rs_seq + 1;
+    const bool zero_snap = llama_gdn_zero_snap() && cparams.n_rs_seq > 0;
+    const int64_t n_copy_slots = zero_snap ? ((x->ne[1] > 1 && x->ne[1] <= cparams.n_rs_batch) ? 2 : 1) : n_slots;
 
-    for (int64_t slot = 0; slot < n_slots; ++slot) {
-        const int64_t s_idx = std::max<int64_t>(0, conv_input->ne[0] - state_cols - slot);
+    for (int64_t slot = 0; slot < n_copy_slots; ++slot) {
+        const int64_t s_idx = zero_snap && slot == 1
+            ? 0
+            : std::max<int64_t>(0, conv_input->ne[0] - state_cols - slot);
 
         ggml_tensor * tail = ggml_view_3d(ctx0, conv_input,
                 state_cols, channels, n_seqs,

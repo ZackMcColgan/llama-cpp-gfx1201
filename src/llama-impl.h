@@ -37,6 +37,14 @@ void llama_log_callback_default(ggml_log_level level, const char * text, void * 
 // helpers
 //
 
+static inline bool llama_gdn_zero_snap() {
+    static const bool on = [] {
+        const char * e = std::getenv("LLAMA_GDN_ZERO_SNAP");
+        return e == nullptr || std::atoi(e) != 0;
+    }();
+    return on;
+}
+
 template <typename T>
 struct no_init {
     T value;

@@ -543,6 +543,11 @@ llama_context::llama_context(
     // a rollback candidate decodes the sampled token plus a full draft, which can be longer than
     // the snapshot depth; never allow the bound to drop below the snapshot depth itself
     cparams.n_rs_batch = std::max(cparams.n_rs_seq + 1, params.n_rs_batch);
+    if (cparams.n_rs_seq > 1 && llama_gdn_zero_snap()) {
+        LLAMA_LOG_INFO("%s: GDN zero-snapshot replay enabled (n_rs_seq %u -> 1, n_rs_batch=%u)\n",
+                       __func__, cparams.n_rs_seq, cparams.n_rs_batch);
+        cparams.n_rs_seq = 1;
+    }
 
     cparams.n_threads               = params.n_threads;
     cparams.n_threads_batch         = params.n_threads_batch;
@@ -6927,6 +6932,10 @@ uint32_t llama_n_seq_max(const llama_context * ctx) {
 
 uint32_t llama_n_rs_seq(const llama_context * ctx) {
     return ctx->get_cparams().n_rs_seq;
+}
+
+uint32_t llama_n_rs_batch(const llama_context * ctx) {
+    return ctx->get_cparams().n_rs_batch;
 }
 
 const llama_model * llama_get_model(const llama_context * ctx) {
