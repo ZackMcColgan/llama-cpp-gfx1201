@@ -7,6 +7,7 @@
 
 #include "common.cuh"
 #include "mmvq.cuh"
+#include "ggml-cpu.h"
 
 #include <algorithm>
 #include <atomic>
@@ -226,6 +227,8 @@ struct table_t {
     int64_t     remap_n_tok = 0;
     std::vector<int32_t> remap_host;    // persistent staging (the async H2D must not race its source)
     std::vector<int32_t> hook_experts;  // the routing the hook last consumed (read-check only)
+    bool        cpu_split_has_hits   = false;
+    bool        cpu_split_has_misses = false;
     // Sync-free decode device remap (GGML_MOE_DEVREMAP): expert -> slot map (slots + e = cold) on the device, its
     // pinned staging, and the previous call's routing written back by the remap kernel into mapped pinned memory.
     int         dr_device   = -1;
@@ -13129,9 +13132,16 @@ bool moe_cache_update_host(const ggml_tensor * weight, const ggml_tensor * weigh
     // fixes the value, and the protection makes the success/failure of this hook CONSTANT per table
     // (true whenever `slots >= used.size()`), which is what a CUDA graph replay needs - a decision that
     // flips per token cannot be baked into one captured graph.
-    for (int32_t e : used) {
-        bool cold = false;
-        (void) access_locked(t, e, stream, used.data(), (int) used.size(), &cold);
+    const bool cpu_split = moe_cache_cpu_split_enabled() &&
+                           t.host != nullptr && t.n_slices == 0 && t.host_pitch == 0 && t.src_off == 0 &&
+                           t.slots < t.n_experts;
+    t.cpu_split_has_hits   = false;
+    t.cpu_split_has_misses = false;
+    if (!cpu_split) {
+        for (int32_t e : used) {
+            bool cold = false;
+            (void) access_locked(t, e, stream, used.data(), (int) used.size(), &cold);
+        }
     }
 
     // issue #274 follow-up (@briansp2020): a fill can fail DURING the pass above, and that is the moment the
@@ -13157,8 +13167,16 @@ bool moe_cache_update_host(const ggml_tensor * weight, const ggml_tensor * weigh
         for (int64_t j = 0; j < n_used; j++) {
             const int32_t e = id_at(tok, j);
             const auto it = t.expert_slot.find(e);
-            if (it != t.expert_slot.end()) {
+            static const bool force_all_cpu = getenv("AGY_CPU_SPLIT_ALL") != nullptr;
+            if (!force_all_cpu && it != t.expert_slot.end()) {
                 remap[(size_t) tok * n_used + j] = it->second;
+                if (cpu_split) {
+                    t.cpu_split_has_hits = true;
+                }
+            } else if (cpu_split && e >= 0 && e < t.n_experts) {
+                // CPU ExpertPool split: mark miss as -1 so GPU skips it and CPU computes it in parallel.
+                remap[(size_t) tok * n_used + j] = -1;
+                t.cpu_split_has_misses = true;
             } else if (g_cold_uva && t.cold_safe && t.host_dev != nullptr && e >= 0 && e < t.n_experts) {
                 // Phase 1b: not resident (never admitted / rejected / evicted).  Encode it in the COLD
                 // region of the id space - the kernel reads `id - n_res_slots` from the host alias.
@@ -13688,6 +13706,9 @@ static bool devremap_prep_locked(table_t & t, int table_id, void * stream) {
 
 bool moe_cache_remap_dev(const ggml_tensor * weight, const ggml_tensor * weight_cpy, const ggml_tensor * ids,
                          void * stream, int device, bool check_only) {
+    if (moe_cache_cpu_split_enabled()) {
+        return false;
+    }
     if (!g_enabled || !g_devremap || weight == nullptr || weight_cpy == nullptr || ids == nullptr ||
         ids->data == nullptr || stream == nullptr || ids->type != GGML_TYPE_I32) {
         return false;
@@ -13925,6 +13946,9 @@ bool moe_cache_stage_cold_begin(
         uint32_t ids_stride, const void * cold_base, int64_t n_res_cold, size_t cold_channel_bytes,
         size_t expert_bytes, void * compute_stream,
         void ** out_stage_base, const int32_t ** out_stage_ids, void ** out_ev_ready) {
+    if (moe_cache_cpu_split_enabled()) {
+        return false;
+    }
     if (!g_enabled || !g_cold_uva || !g_cold_stage_on || cold_base == nullptr || ids == nullptr ||
         compute_stream == nullptr || expert_bytes == 0 ||
         device < 0 || device >= GGML_CUDA_MAX_DEVICES) {
@@ -15253,4 +15277,392 @@ void moe_cache_selftest() {
     if (g_device >= 0) {
         (void) cudaSetDevice(prev);
     }
+}
+
+// =========================================================================================================
+// CPU ExpertPool split execution (Item 2): compute decode VRAM cache misses on a bounded CPU thread pool
+// in parallel with GPU VRAM hits, then merge in exact routing order.
+// =========================================================================================================
+
+bool moe_cache_cpu_split_enabled() {
+    static const bool on = [] {
+        const char * e = getenv("GGML_MOE_CPU_SPLIT");
+        return e != nullptr && e[0] != '\0' && atoi(e) != 0;
+    }();
+    return on;
+}
+
+namespace {
+
+using fn_get_type_traits_cpu_t = const struct ggml_type_traits_cpu * (*)(enum ggml_type);
+
+static const struct ggml_type_traits_cpu * cpu_split_traits(enum ggml_type type) {
+    static const fn_get_type_traits_cpu_t fn = []() -> fn_get_type_traits_cpu_t {
+#if defined(_WIN32)
+        HMODULE h = GetModuleHandleA("ggml-cpu.dll");
+        if (h == nullptr) {
+            h = GetModuleHandleA(nullptr);
+        }
+        return h != nullptr ? (fn_get_type_traits_cpu_t) GetProcAddress(h, "ggml_get_type_traits_cpu") : nullptr;
+#else
+        return nullptr;
+#endif
+    }();
+    return fn != nullptr ? fn(type) : nullptr;
+}
+
+struct cpu_split_miss_t {
+    int32_t      tok;
+    int32_t      ch;
+    int32_t      expert;
+    const char * w_base;
+};
+
+struct cpu_split_chunk_t {
+    int32_t miss_idx;
+    int64_t r0;
+    int64_t r1;
+};
+
+struct cpu_split_ctx_t {
+    const struct ggml_type_traits *     base_traits = nullptr;
+    const struct ggml_type_traits_cpu * cpu_traits  = nullptr;
+    const struct ggml_type_traits_cpu * q8_traits   = nullptr;
+    int64_t K            = 0;
+    int64_t M            = 0;
+    size_t  w_row_stride = 0;
+    size_t  x_row_stride = 0;
+    int64_t n_src1_col   = 1;
+    const char * x_data  = nullptr; // quantized (if cpu_traits) or float (if fallback)
+    float *      dst     = nullptr;
+    const cpu_split_miss_t * misses = nullptr;
+    const cpu_split_chunk_t * chunks = nullptr;
+    int          n_chunks = 0;
+    std::atomic<int> next_chunk{0};
+    std::atomic<int> pending{0};
+};
+
+static void cpu_split_run_chunk(const cpu_split_ctx_t & ctx, int ci) {
+    const cpu_split_chunk_t & ch = ctx.chunks[ci];
+    const cpu_split_miss_t  & ms = ctx.misses[ch.miss_idx];
+    const int64_t src1_col = ctx.n_src1_col == 1 ? 0 : ms.ch;
+    const char * x_row = ctx.x_data + ((size_t) ms.tok * (size_t) ctx.n_src1_col + (size_t) src1_col) * ctx.x_row_stride;
+    float * y_out = ctx.dst + (size_t) ch.miss_idx * (size_t) ctx.M;
+
+    if (ctx.cpu_traits != nullptr && ctx.cpu_traits->vec_dot != nullptr) {
+        for (int64_t r = ch.r0; r < ch.r1; r++) {
+            const char * w_ptr = ms.w_base + (size_t) r * ctx.w_row_stride;
+            ctx.cpu_traits->vec_dot((int) ctx.K, y_out + r, sizeof(float),
+                                    w_ptr, ctx.w_row_stride, x_row, 0, 1);
+        }
+    } else if (ctx.base_traits != nullptr && ctx.base_traits->to_float != nullptr) {
+        thread_local std::vector<float> tmp_w;
+        if ((int64_t) tmp_w.size() < ctx.K) {
+            tmp_w.resize((size_t) ctx.K);
+        }
+        const float * xf = (const float *) x_row;
+        for (int64_t r = ch.r0; r < ch.r1; r++) {
+            ctx.base_traits->to_float(ms.w_base + (size_t) r * ctx.w_row_stride, tmp_w.data(), ctx.K);
+            double acc = 0.0;
+            for (int64_t k = 0; k < ctx.K; k++) {
+                acc += (double) tmp_w[(size_t) k] * (double) xf[(size_t) k];
+            }
+            y_out[r] = (float) acc;
+        }
+    }
+}
+
+struct cpu_split_pool_t {
+    std::mutex              m;
+    std::condition_variable cv_go;
+    std::condition_variable cv_done;
+    int                     n_helpers = 0;
+    bool                    inited    = false;
+    bool                    stop      = false;
+    cpu_split_ctx_t         ctx;
+    uint64_t                gen       = 0;
+
+    void init_once() {
+        std::lock_guard<std::mutex> lk(m);
+        if (inited) {
+            return;
+        }
+        inited = true;
+        const unsigned hw = std::thread::hardware_concurrency();
+        // Leave 2 cores free per budget; caller thread also participates.
+        const int total_budget = hw > 3 ? (int) (hw - 2) : 1;
+        n_helpers = std::max(0, total_budget - 1);
+        for (int i = 0; i < n_helpers; i++) {
+            std::thread([this]() { worker_loop(); }).detach();
+        }
+    }
+
+    void worker_loop() {
+        uint64_t seen = 0;
+        for (;;) {
+            {
+                std::unique_lock<std::mutex> lk(m);
+                cv_go.wait(lk, [&] { return stop || gen != seen; });
+                if (stop) {
+                    return;
+                }
+                seen = gen;
+            }
+            for (;;) {
+                const int ci = ctx.next_chunk.fetch_add(1, std::memory_order_relaxed);
+                if (ci >= ctx.n_chunks) {
+                    break;
+                }
+                cpu_split_run_chunk(ctx, ci);
+                if (ctx.pending.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                    std::lock_guard<std::mutex> lk(m);
+                    cv_done.notify_all();
+                }
+            }
+        }
+    }
+
+    void dispatch() {
+        init_once();
+        ctx.next_chunk.store(0, std::memory_order_relaxed);
+        ctx.pending.store(ctx.n_chunks, std::memory_order_release);
+        if (n_helpers > 0 && ctx.n_chunks > 1) {
+            {
+                std::lock_guard<std::mutex> lk(m);
+                gen++;
+            }
+            cv_go.notify_all();
+        }
+        for (;;) {
+            const int ci = ctx.next_chunk.fetch_add(1, std::memory_order_relaxed);
+            if (ci >= ctx.n_chunks) {
+                break;
+            }
+            cpu_split_run_chunk(ctx, ci);
+            ctx.pending.fetch_sub(1, std::memory_order_acq_rel);
+        }
+        if (ctx.pending.load(std::memory_order_acquire) > 0) {
+            std::unique_lock<std::mutex> lk(m);
+            cv_done.wait(lk, [&] { return ctx.pending.load(std::memory_order_acquire) == 0; });
+        }
+    }
+};
+
+static cpu_split_pool_t & cpu_split_pool() {
+    static cpu_split_pool_t * p = new cpu_split_pool_t;
+    return *p;
+}
+
+struct cpu_split_state_t {
+    float *                       h_src1    = nullptr;
+    size_t                        src1_cap  = 0;
+    float *                       h_dst     = nullptr;
+    size_t                        dst_cap   = 0;
+    cudaEvent_t                   ev_d2h    = nullptr;
+    bool                          active    = false;
+    std::vector<cpu_split_miss_t> misses;
+    std::vector<char>             q_x;
+    std::vector<cpu_split_chunk_t> chunks;
+};
+
+static cpu_split_state_t g_cpu_split_state[GGML_CUDA_MAX_DEVICES];
+
+static bool cpu_split_ensure_bufs(cpu_split_state_t & st, int device, size_t need_src1, size_t need_dst) {
+    device_guard dg(device);
+    if (st.ev_d2h == nullptr) {
+        if (cudaEventCreateWithFlags(&st.ev_d2h, cudaEventDisableTiming) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return false;
+        }
+    }
+    if (need_src1 > st.src1_cap) {
+        if (st.h_src1 != nullptr) { (void) cudaFreeHost(st.h_src1); st.h_src1 = nullptr; st.src1_cap = 0; }
+        const size_t cap = std::max(need_src1, (size_t) 256 * 1024);
+        if (cudaMallocHost((void **) &st.h_src1, cap) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return false;
+        }
+        st.src1_cap = cap;
+    }
+    if (need_dst > st.dst_cap) {
+        if (st.h_dst != nullptr) { (void) cudaFreeHost(st.h_dst); st.h_dst = nullptr; st.dst_cap = 0; }
+        const size_t cap = std::max(need_dst, (size_t) 256 * 1024);
+        if (cudaMallocHost((void **) &st.h_dst, cap) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return false;
+        }
+        st.dst_cap = cap;
+    }
+    return true;
+}
+
+} // namespace
+
+bool moe_cache_cpu_split_begin(const ggml_tensor * weight_cpy, const ggml_tensor * src1,
+                               const ggml_tensor * ids, ggml_tensor * dst,
+                               void * stream, int device, bool * out_has_gpu_hits) {
+    if (out_has_gpu_hits != nullptr) { *out_has_gpu_hits = true; }
+    if (!moe_cache_cpu_split_enabled() || !g_enabled || weight_cpy == nullptr || src1 == nullptr ||
+        ids == nullptr || dst == nullptr || stream == nullptr || device < 0 || device >= GGML_CUDA_MAX_DEVICES) {
+        return false;
+    }
+    if (src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 ||
+        !ggml_is_contiguous(src1) || !ggml_is_contiguous(dst)) {
+        return false;
+    }
+
+    cpu_split_state_t & st = g_cpu_split_state[device];
+    st.active = false;
+    st.misses.clear();
+
+    const int64_t n_used = ids->ne[0];
+    const int64_t n_tok  = ids->ne[1];
+    {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        int id = alias_find_checked(weight_cpy, device, name_layer(dst));
+        if (id < 0 && weight_cpy->buffer != nullptr) {
+            const auto sit = g_sem_to_id.find(std::make_tuple(name_layer(dst), sem_role(weight_cpy), device));
+            if (sit != g_sem_to_id.end()) {
+                id = sit->second;
+            }
+        }
+        if (id < 0) {
+            return false;
+        }
+        table_t & t = g_tables[id];
+        if (!t.cpu_split_has_misses || t.host == nullptr || t.remap_n_used != n_used || t.remap_n_tok != n_tok ||
+            (int64_t) t.remap_host.size() < n_used * n_tok || (int64_t) t.hook_experts.size() < n_used * n_tok) {
+            return false;
+        }
+        if (out_has_gpu_hits != nullptr) {
+            *out_has_gpu_hits = t.cpu_split_has_hits;
+        }
+        host_pool_t * pool = table_pool_locked(t);
+        const size_t w_row_stride = ggml_row_size(weight_cpy->type, weight_cpy->ne[0]);
+        if (w_row_stride == 0 || t.host_bytes < (size_t) weight_cpy->ne[1] * w_row_stride) {
+            return false;
+        }
+        for (int64_t tok = 0; tok < n_tok; tok++) {
+            for (int64_t j = 0; j < n_used; j++) {
+                const size_t idx = (size_t) tok * (size_t) n_used + (size_t) j;
+                if (t.remap_host[idx] >= 0) {
+                    continue;
+                }
+                const int32_t e = t.hook_experts[idx];
+                if (e < 0 || e >= t.n_experts) {
+                    continue;
+                }
+                const char * w_base = (const char *) t.host + (size_t) e * t.host_bytes;
+                if (pool != nullptr && !pool->failed && pool->base != nullptr) {
+                    const auto pit = pool->expert_slot.find(e);
+                    if (pit != pool->expert_slot.end() && pit->second >= 0 && pit->second < pool->slots &&
+                        (size_t) pit->second < pool->slot_state.size() && pool->slot_state[(size_t) pit->second] == 1) {
+                        w_base = pool->base + (size_t) pit->second * pool->host_bytes;
+                    }
+                }
+                st.misses.push_back({ (int32_t) tok, (int32_t) j, e, w_base });
+            }
+        }
+    }
+
+    if (st.misses.empty()) {
+        return false;
+    }
+
+    const size_t src1_bytes = ggml_nbytes(src1);
+    const size_t dst_bytes  = st.misses.size() * (size_t) dst->ne[0] * sizeof(float);
+    if (!cpu_split_ensure_bufs(st, device, src1_bytes, dst_bytes)) {
+        st.misses.clear();
+        return false;
+    }
+
+    device_guard dg(device);
+    if (cudaMemcpyAsync(st.h_src1, src1->data, src1_bytes, cudaMemcpyDeviceToHost, (cudaStream_t) stream) != cudaSuccess ||
+        cudaEventRecord(st.ev_d2h, (cudaStream_t) stream) != cudaSuccess) {
+        (void) cudaGetLastError();
+        st.misses.clear();
+        return false;
+    }
+    st.active = true;
+    return true;
+}
+
+void moe_cache_cpu_split_end(const ggml_tensor * weight_cpy, const ggml_tensor * src1,
+                             const ggml_tensor * ids, ggml_tensor * dst,
+                             void * stream, int device) {
+    GGML_UNUSED(ids);
+    if (device < 0 || device >= GGML_CUDA_MAX_DEVICES) {
+        return;
+    }
+    cpu_split_state_t & st = g_cpu_split_state[device];
+    if (!st.active || st.misses.empty()) {
+        st.active = false;
+        return;
+    }
+    st.active = false;
+
+    device_guard dg(device);
+    (void) cudaEventSynchronize(st.ev_d2h);
+    (void) cudaGetLastError();
+
+    const int64_t K          = weight_cpy->ne[0];
+    const int64_t M          = weight_cpy->ne[1];
+    const int64_t n_src1_col = src1->ne[1];
+    const int64_t n_tok      = src1->ne[2];
+
+    const struct ggml_type_traits *     base_traits = ggml_get_type_traits(weight_cpy->type);
+    const struct ggml_type_traits_cpu * cpu_traits  = cpu_split_traits(weight_cpy->type);
+    const struct ggml_type_traits_cpu * q8_traits   = cpu_traits != nullptr ? cpu_split_traits(cpu_traits->vec_dot_type) : nullptr;
+    const bool use_vec_dot = cpu_traits != nullptr && cpu_traits->vec_dot != nullptr &&
+                             q8_traits != nullptr && q8_traits->from_float != nullptr;
+
+    cpu_split_pool_t & pool = cpu_split_pool();
+    cpu_split_ctx_t  & ctx  = pool.ctx;
+    ctx.base_traits  = base_traits;
+    ctx.cpu_traits   = use_vec_dot ? cpu_traits : nullptr;
+    ctx.q8_traits    = use_vec_dot ? q8_traits  : nullptr;
+    ctx.K            = K;
+    ctx.M            = M;
+    ctx.w_row_stride = ggml_row_size(weight_cpy->type, K);
+    ctx.n_src1_col   = n_src1_col;
+    ctx.dst          = st.h_dst;
+    ctx.misses       = st.misses.data();
+
+    if (use_vec_dot) {
+        ctx.x_row_stride = ggml_row_size(cpu_traits->vec_dot_type, K);
+        st.q_x.resize((size_t) (n_tok * n_src1_col) * ctx.x_row_stride);
+        for (int64_t t = 0; t < n_tok; t++) {
+            for (int64_t c = 0; c < n_src1_col; c++) {
+                const float * x_f = (const float *) ((const char *) st.h_src1 + (size_t) c * src1->nb[1] + (size_t) t * src1->nb[2]);
+                char * q_dst = st.q_x.data() + ((size_t) t * (size_t) n_src1_col + (size_t) c) * ctx.x_row_stride;
+                q8_traits->from_float(x_f, q_dst, K);
+            }
+        }
+        ctx.x_data = st.q_x.data();
+    } else {
+        ctx.x_row_stride = (size_t) K * sizeof(float);
+        ctx.x_data       = (const char *) st.h_src1;
+    }
+
+    st.chunks.clear();
+    const int64_t chunk_rows = 64;
+    for (int32_t mi = 0; mi < (int32_t) st.misses.size(); mi++) {
+        for (int64_t r0 = 0; r0 < M; r0 += chunk_rows) {
+            const int64_t r1 = r0 + chunk_rows < M ? r0 + chunk_rows : M;
+            st.chunks.push_back({ mi, r0, r1 });
+        }
+    }
+    ctx.chunks   = st.chunks.data();
+    ctx.n_chunks = (int) st.chunks.size();
+
+    pool.dispatch();
+
+    const size_t slice_bytes = (size_t) M * sizeof(float);
+    for (size_t mi = 0; mi < st.misses.size(); mi++) {
+        const cpu_split_miss_t & ms = st.misses[mi];
+        char * d_ptr = (char *) dst->data + (size_t) ms.ch * dst->nb[1] + (size_t) ms.tok * dst->nb[2];
+        (void) cudaMemcpyAsync(d_ptr, st.h_dst + mi * (size_t) M, slice_bytes,
+                               cudaMemcpyHostToDevice, (cudaStream_t) stream);
+    }
+    st.misses.clear();
 }

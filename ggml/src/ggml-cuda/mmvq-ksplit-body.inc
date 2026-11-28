@@ -66,6 +66,9 @@
     uint32_t sample_dst;
 
     ggml_cuda_pdl_sync();
+    if (!shared_expert && ncols_dst == 1 && ids && ids[channel_dst] < 0) {
+        return;
+    }
     channel_x  = shared_expert ? 0 : ncols_dst == 1 && ids ? ids[channel_dst] : fastdiv(channel_dst, channel_ratio);
     channel_y  = ncols_dst == 1 && ids ? fastmodulo(channel_dst, nchannels_y) : channel_dst;
     sample_dst = blockIdx.z;

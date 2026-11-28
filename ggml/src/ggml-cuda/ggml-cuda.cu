@@ -7830,9 +7830,16 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
 
             ggml_tensor * saved_s0 = dst->src[0];
             ggml_tensor * saved_s2 = dst->src[2];
+            bool has_gpu_hits = true;
+            const bool cpu_split = moe_cache_cpu_split_begin(src0, src1, ids, dst, ctx.stream(), ctx.device, &has_gpu_hits);
             dst->src[0] = &src0c;
             dst->src[2] = &idsc;
-            ggml_cuda_mul_mat_id(ctx, dst);
+            if (!cpu_split || has_gpu_hits) {
+                ggml_cuda_mul_mat_id(ctx, dst);
+            }
+            if (cpu_split) {
+                moe_cache_cpu_split_end(src0, src1, ids, dst, ctx.stream(), ctx.device);
+            }
             dst->src[0] = saved_s0;
             dst->src[2] = saved_s2;
             return;
@@ -8950,7 +8957,7 @@ static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph) {
             if (cc < 0) {
                 cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
             }
-            if (ggml_cuda_mul_mat_id_needs_sync(node, cc)) {
+            if (ggml_cuda_mul_mat_id_needs_sync(node, cc) || moe_cache_cpu_split_enabled()) {
                 // the mul_mat_id fallback path synchronizes the stream, so we cannot use CUDA graphs
                 // ref: https://github.com/ggml-org/llama.cpp/pull/18958
                 use_cuda_graph = false;

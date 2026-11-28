@@ -42,6 +42,10 @@ static __global__ void moe_verify_dedup_plan_kernel(
     for (int32_t tok = 0; tok < (int32_t) ncols_dst; tok++) {
         for (int32_t ch = 0; ch < (int32_t) nchannels_dst; ch++) {
             const int32_t eid = ids[ch + tok * ids_stride];
+            if (eid < 0) {
+                tmp_pair[tok * (int32_t) nchannels_dst + ch] = -1;
+                continue;
+            }
             int32_t g = -1;
             for (int32_t k = 0; k < ngrp; k++) {
                 if (tmp_exp[k] == eid) {
@@ -68,6 +72,9 @@ static __global__ void moe_verify_dedup_plan_kernel(
     for (int32_t tok = 0; tok < (int32_t) ncols_dst; tok++) {
         for (int32_t ch = 0; ch < (int32_t) nchannels_dst; ch++) {
             const int32_t g = tmp_pair[tok * (int32_t) nchannels_dst + ch];
+            if (g < 0) {
+                continue;
+            }
             const int32_t pos = grp_offset[g] + grp_count[g]++;
             grp_pairs[pos] = (ch << 8) | tok;
         }
@@ -255,6 +262,9 @@ static __global__ void mul_mat_vec_q_moe(
     // The shared-expert lane reads its own table at channel 0; its routing id is not in `ids`,
     // so the cache slot lookup and the UVA cold seam apply to the routed lanes only.
     const int32_t raw_id = shared_expert ? 0 : ids[channel_dst + token_idx * ids_stride];
+    if (!shared_expert && raw_id < 0) {
+        return;
+    }
     // The cache serves the routed lane through a materialized slot-remapped id (or the raw id for an
     // identity table); the shared-expert lane reads its own table at channel 0.
     const uint32_t channel_x_raw = (uint32_t) raw_id;

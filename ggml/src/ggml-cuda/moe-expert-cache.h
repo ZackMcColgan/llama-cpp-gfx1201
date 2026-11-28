@@ -544,6 +544,14 @@ bool moe_cache_stage_cold_begin(
         size_t expert_bytes, void * compute_stream,
         void ** out_stage_base, const int32_t ** out_stage_ids, void ** out_ev_ready);
 
+bool moe_cache_cpu_split_enabled();
+bool moe_cache_cpu_split_begin(const struct ggml_tensor * weight_cpy, const struct ggml_tensor * src1,
+                               const struct ggml_tensor * ids, struct ggml_tensor * dst,
+                               void * stream, int device, bool * out_has_gpu_hits);
+void moe_cache_cpu_split_end(const struct ggml_tensor * weight_cpy, const struct ggml_tensor * src1,
+                             const struct ggml_tensor * ids, struct ggml_tensor * dst,
+                             void * stream, int device);
+
 void moe_cache_init(int device);   // lazy, per device; safe to call repeatedly
 void moe_cache_selftest();         // synthetic arena fill/verify
 void moe_cache_report();           // hit/miss/fill/eviction summary

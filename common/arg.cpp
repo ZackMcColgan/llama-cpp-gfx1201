@@ -3093,6 +3093,17 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ));
     add_opt(common_arg(
+        {"--moe-cpu-split"},
+        "compute MoE decode VRAM cache misses on a bounded CPU ExpertPool in parallel with GPU hits",
+        [](common_params &) {
+#if defined(_WIN32)
+            _putenv_s("GGML_MOE_CPU_SPLIT", "1");
+#else
+            setenv("GGML_MOE_CPU_SPLIT", "1", 1);
+#endif
+        }
+    ).set_env("GGML_MOE_CPU_SPLIT"));
+    add_opt(common_arg(
         {"--adapt-decay"}, "F",
         "EMA usage decay factor per adaptation step (default: 0.97)",
         [](common_params &, const std::string & value) {
