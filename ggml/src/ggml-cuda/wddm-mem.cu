@@ -154,6 +154,18 @@ int64_t ggml_hip_win_available_ram_bytes() {
     return (int64_t) st.ullAvailPhys;
 }
 
+// Total physical RAM on Windows, used to derive the WDDM shared (aperture) pinned-memory ceiling
+// (~50% of installed RAM per adapter, since D3DKMTQueryStatistics can report multiple aperture segments
+// whose CommitLimits sum to 100% of RAM even though WDDM enforces the 50% shared-memory cap across them).
+int64_t ggml_hip_win_total_ram_bytes() {
+    MEMORYSTATUSEX st = {};
+    st.dwLength = sizeof(st);
+    if (!GlobalMemoryStatusEx(&st) || st.ullTotalPhys == 0) {
+        return -1;
+    }
+    return (int64_t) st.ullTotalPhys;
+}
+
 // The adapter's SHARED (aperture) segments, all processes: where a pinned host allocation (`hipHostMalloc`,
 // `cudaHostAlloc`, `cudaHostRegister`) lands on Windows.  They are NOT VRAM, and `ggml_hip_mem_get_info`
 // deliberately ignores them, but they are the ceiling the host-expert pool actually hits: on issue #274's box

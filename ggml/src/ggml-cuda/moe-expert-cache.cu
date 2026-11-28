@@ -68,6 +68,7 @@ static inline int64_t moe_cache_max_i64(int64_t a, int64_t b) { return a > b ? a
 static void heat_pull_locked();
 #if defined(GGML_USE_HIP) && defined(_WIN32)
 int64_t ggml_hip_win_available_ram_bytes();   // GlobalMemoryStatusEx (wddm-mem.cu)
+int64_t ggml_hip_win_total_ram_bytes();       // GlobalMemoryStatusEx (wddm-mem.cu)
 // The adapter's SHARED (aperture) segments, all processes: what a pinned host allocation is charged
 // against on Windows, and NOT the same figure as `ggml_hip_win_available_ram_bytes()` (issue #274).
 bool    ggml_hip_win_shared_mem_info(int64_t * limit_mib, int64_t * resident_mib);
@@ -2977,6 +2978,36 @@ static void pool_transport_observe_locked(int64_t bytes, int64_t us) {
 // `planned_total` is the pre-ceiling pinned size the caller was aiming for (FRAC / MIB / cov plan), i.e. the
 // denominator the ceiling is compared against.  It is a process-wide number, so the scale is too.
 // The `MOE_HOST_POOL_RAM_PCT` ceiling in bytes, measured once (0 = no ceiling: disabled, or no MemAvailable).
+#if defined(GGML_USE_HIP) && defined(_WIN32)
+// Effective Windows WDDM shared (aperture) pinned-memory limit and currently resident bytes (in MiB).
+// WDDM enforces a ~50% physical RAM shared GPU memory cap (divided across visible GPUs on ROCm/Windows,
+// ROCm/TheRock#9339), even when D3DKMTQueryStatistics reports multiple aperture segments whose CommitLimits
+// sum to 100% of RAM (measured on 32 GiB RX 9070 XT: CommitLimit sum = 32694 MiB, OOM at 16011 MiB resident).
+static bool pool_win_wddm_shared_budget_mib(int64_t * limit_mib_out, int64_t * resident_mib_out) {
+    int64_t shm_limit_mib = -1, shm_resident_mib = -1;
+    if (!ggml_hip_win_shared_mem_info(&shm_limit_mib, &shm_resident_mib) ||
+            shm_limit_mib <= 0 || shm_resident_mib < 0) {
+        return false;
+    }
+    int64_t eff_limit_mib = shm_limit_mib;
+    const int64_t total_ram_bytes = ggml_hip_win_total_ram_bytes();
+    if (total_ram_bytes > 0) {
+        int ndev = 1;
+        if (hipGetDeviceCount(&ndev) != hipSuccess || ndev < 1) {
+            (void) hipGetLastError();
+            ndev = 1;
+        }
+        const int64_t half_ram_per_gpu_mib = (total_ram_bytes >> 21) / (int64_t) ndev;
+        if (half_ram_per_gpu_mib > 0 && half_ram_per_gpu_mib < eff_limit_mib) {
+            eff_limit_mib = half_ram_per_gpu_mib;
+        }
+    }
+    if (limit_mib_out    != nullptr) { *limit_mib_out    = eff_limit_mib; }
+    if (resident_mib_out != nullptr) { *resident_mib_out = shm_resident_mib; }
+    return true;
+}
+#endif
+
 static int64_t pool_ram_cap_locked() {
     if (g_pool_ram_pct <= 0) {
         return 0;
@@ -3000,6 +3031,29 @@ static int64_t pool_ram_cap_locked() {
             GGML_LOG_INFO("%s: host pool RAM ceiling: %d%% of MemAvailable = %.1f MiB (MOE_HOST_POOL_RAM_PCT)\n",
                           __func__, g_pool_ram_pct, (double) g_pool_ram_cap / (1024.0 * 1024.0));
         }
+#if defined(GGML_USE_HIP) && defined(_WIN32)
+        // On Windows WDDM, pinned host allocations are charged against the adapter's shared (aperture) segment
+        // (~50% of system RAM), NOT MemAvailable.  Exhausting the shared segment to 0 MiB leaves amdhip64_7.dll
+        // unable to allocate internal HSA/code-object buffers on the next hipModuleLoad/hipLaunchKernel (0xC0000005).
+        // Bound the auto/derived pool ceiling to the adapter's free shared aperture minus headroom for the runtime,
+        // ROCm_Host buffers, H2D calibration, and bounce/coalesced rings.
+        const int64_t wddm_headroom_mib = (int64_t) env_int("MOE_HOST_POOL_WDDM_HEADROOM_MIB", 3584);
+        if (wddm_headroom_mib > 0) {
+            int64_t shm_limit_mib = -1, shm_resident_mib = -1;
+            if (pool_win_wddm_shared_budget_mib(&shm_limit_mib, &shm_resident_mib)) {
+                const int64_t shm_free_mib = shm_limit_mib > shm_resident_mib ? (shm_limit_mib - shm_resident_mib) : 0;
+                const int64_t wddm_cap_mib = shm_free_mib > wddm_headroom_mib ? (shm_free_mib - wddm_headroom_mib) : 0;
+                const int64_t wddm_cap     = wddm_cap_mib > 0 ? (wddm_cap_mib << 20) : 1;
+                if (g_pool_ram_cap <= 0 || wddm_cap < g_pool_ram_cap) {
+                    g_pool_ram_cap = wddm_cap;
+                    GGML_LOG_WARN("%s: Windows WDDM shared (aperture) ceiling: %lld MiB free (%lld/%lld MiB resident/cap) "
+                                  "minus %lld MiB headroom (MOE_HOST_POOL_WDDM_HEADROOM_MIB) -> capping host pool at %lld MiB\n",
+                                  __func__, (long long) shm_free_mib, (long long) shm_resident_mib,
+                                  (long long) shm_limit_mib, (long long) wddm_headroom_mib, (long long) wddm_cap_mib);
+                }
+            }
+        }
+#endif
     }
     return g_pool_ram_cap;
 }
@@ -3423,7 +3477,39 @@ static host_pool_t * table_pool_locked(table_t & t) {
         const size_t place_pad   = (size_t) ((uint64_t) t.src_offs % (uint64_t) POOL_PLACE_ALIGN);
         const size_t alloc_bytes = pool_bytes + 2 * POOL_PLACE_ALIGN;
         cudaError_t  alloc_err  = (cudaError_t) -1;   // for HIP, whose enum has no `cudaErrorUnknown`
-        /**/ if (strcmp(pool_alloc, "thp") == 0) {
+        bool         wddm_guard_refused = false;
+#if defined(GGML_USE_HIP) && defined(_WIN32)
+        // Pre-allocation survival guard for Windows WDDM (protects both auto and oversized explicit `-lme N`):
+        // never drain the adapter's shared (aperture) segment below min_free_mib, because amdhip64_7.dll AVs
+        // (0xC0000005) on subsequent hipModuleLoad / hipLaunchKernel if 0 MiB of shared aperture remains.
+        // We decline this table's pool WITHOUT latching g_pinned_off so the preserved headroom keeps the HIP
+        // runtime and small bounce rings operational.
+        {
+            const int64_t min_free_mib = (int64_t) env_int("MOE_HOST_POOL_WDDM_MIN_FREE_MIB", 2048);
+            const int64_t req_mib      = (int64_t) ((alloc_bytes + ((size_t) 1 << 20) - 1) >> 20);
+            int64_t shm_limit_mib = -1, shm_resident_mib = -1;
+            if (min_free_mib > 0 &&
+                    pool_win_wddm_shared_budget_mib(&shm_limit_mib, &shm_resident_mib) &&
+                    (shm_limit_mib - shm_resident_mib - req_mib) < min_free_mib) {
+                wddm_guard_refused = true;
+                p.failed = true;
+                static bool warned_wddm_pool = false;
+                if (!warned_wddm_pool) {
+                    warned_wddm_pool = true;
+                    GGML_LOG_WARN("%s: declining pinned host pool for layer=%d role=%s (%.1f MiB) to preserve "
+                                  "%lld MiB of Windows WDDM shared (aperture) headroom (%lld/%lld MiB resident/limit; "
+                                  "%.1f MiB pinned so far).  Remaining tables fall back to the bounce ring; lower -lme "
+                                  "or use -lme auto to distribute the budget evenly across all layers.\n",
+                                  __func__, t.layer, t.role.c_str(), (double) pool_bytes / (1024.0 * 1024.0),
+                                  (long long) min_free_mib, (long long) shm_resident_mib, (long long) shm_limit_mib,
+                                  (double) g_pinned_tier_bytes / (1024.0 * 1024.0));
+                }
+            }
+        }
+#endif
+        if (wddm_guard_refused) {
+            // handled above; skip cudaHostAlloc and do not latch g_pinned_off
+        } else if (strcmp(pool_alloc, "thp") == 0) {
             mem = pool_mmap_thp_alloc(alloc_bytes);
             if (mem != nullptr) {
                 p.mmap_bytes = pool_bytes;
@@ -3441,7 +3527,9 @@ static host_pool_t * table_pool_locked(table_t & t) {
         } else {
             alloc_err = cudaHostAlloc(&mem, alloc_bytes, cudaHostAllocPortable | cudaHostAllocMapped);
         }
-        if (alloc_err == cudaSuccess) {
+        if (wddm_guard_refused) {
+            // p.failed already true
+        } else if (alloc_err == cudaSuccess) {
             p.base_alloc  = mem;
             p.alloc_bytes = alloc_bytes;
             p.base        = (char *) mem + place_pad;
@@ -4507,6 +4595,26 @@ static int bounce_acquire(table_t & t) {
         return -1;
     }
     device_guard dg(t.device);
+#if defined(GGML_USE_HIP) && defined(_WIN32)
+    {
+        const int64_t min_free_mib = (int64_t) env_int("MOE_HOST_POOL_WDDM_BOUNCE_MIN_FREE_MIB", 512);
+        const int64_t req_mib      = (int64_t) ((t.host_bytes + ((size_t) 1 << 20) - 1) >> 20);
+        int64_t shm_limit_mib = -1, shm_resident_mib = -1;
+        if (min_free_mib > 0 &&
+                pool_win_wddm_shared_budget_mib(&shm_limit_mib, &shm_resident_mib) &&
+                (shm_limit_mib - shm_resident_mib - req_mib) < min_free_mib) {
+            static bool warned_wddm_bounce = false;
+            if (!warned_wddm_bounce) {
+                warned_wddm_bounce = true;
+                GGML_LOG_WARN("%s: declining bounce ring growth (%.1f MiB for layer=%d role=%s) to preserve "
+                              "%lld MiB of Windows WDDM shared (aperture) headroom (%lld/%lld MiB resident/limit)\n",
+                              __func__, (double) t.host_bytes / (1024.0 * 1024.0), t.layer, t.role.c_str(),
+                              (long long) min_free_mib, (long long) shm_resident_mib, (long long) shm_limit_mib);
+            }
+            return -1;
+        }
+    }
+#endif
     void *      mem = nullptr;
     cudaEvent_t ev  = nullptr;
     const cudaError_t alloc_err = cudaHostAlloc(&mem, t.host_bytes,
