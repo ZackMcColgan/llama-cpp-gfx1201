@@ -1629,6 +1629,9 @@ static constexpr int mmq_rdna3_5_id_get_J(const ggml_type type, const int64_t ro
         case GGML_TYPE_IQ2_XXS: // Qwen3.8-Flash-Next GSQ-RCO gate/up (IQ2_XXS, IQ2_S) and down (Q2_0) experts
         case GGML_TYPE_IQ2_S:
         case GGML_TYPE_Q2_0:
+        case GGML_TYPE_TQ2_T:
+        case GGML_TYPE_TQK6:
+        case GGML_TYPE_TQK7:
             // the bands came from the gfx1151 source of record, which keeps the plain path for these:
             // RDNA4 measured the routed-compact path faster there (bit-identical), RDNA3_5 was not re-measured
             if (!rdna4) {
@@ -1658,6 +1661,9 @@ static constexpr bool mmq_rdna3_5_id_use_compact(const ggml_type type, const int
         case GGML_TYPE_IQ2_XXS:
         case GGML_TYPE_IQ2_S:
         case GGML_TYPE_Q2_0:
+        case GGML_TYPE_TQ2_T:
+        case GGML_TYPE_TQK6:
+        case GGML_TYPE_TQK7:
             // see mmq_rdna3_5_id_get_J: RDNA4-only enablement, gfx1151 keeps its measured plain path
             if (!rdna4) {
                 return false;
@@ -1696,6 +1702,8 @@ static_assert(mmq_rdna3_5_id_use_compact(GGML_TYPE_IQ2_XS, 48, true)); // gfx120
 static_assert(!mmq_rdna3_5_id_use_compact(GGML_TYPE_IQ2_XS, 48, false)); // gfx1151 keeps the plain path (source of record)
 static_assert(mmq_rdna3_5_id_use_compact(GGML_TYPE_IQ4_XS, MMQ_IQ_ID_J_MID));
 static_assert(mmq_rdna3_5_id_use_compact(GGML_TYPE_IQ4_NL, MMQ_IQ_ID_J_MID));
+static_assert(mmq_rdna3_5_id_use_compact(GGML_TYPE_TQ2_T, 48, true));
+static_assert(!mmq_rdna3_5_id_use_compact(GGML_TYPE_TQ2_T, 48, false));
 
 // one descriptor per real (expert, J-tile) pair; the builder runs as a single block with one thread per expert
 template <int J>
