@@ -10,11 +10,14 @@
 #include "ngram-mod.h"
 #include "sampling.h"
 #include "speculative-adaptive.h"
+#include "draft-policy.h"
+#include "suffix-drafter.h"
 
 #include "../src/llama-ext.h" // staging API: llama_set_embeddings_nextn_from (used by the MTP prompt-tail ingest)
 
 #include <algorithm>
 #include <cassert>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <fstream>
@@ -127,7 +130,8 @@ const std::map<std::string, common_speculative_type> common_speculative_type_fro
     {"ngram-map-k",        COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K},
     {"ngram-map-k4v",      COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V},
     {"ngram-mod",          COMMON_SPECULATIVE_TYPE_NGRAM_MOD},
-    {"ngram-cache",        COMMON_SPECULATIVE_TYPE_NGRAM_CACHE}
+    {"ngram-cache",        COMMON_SPECULATIVE_TYPE_NGRAM_CACHE},
+    {"suffix",             COMMON_SPECULATIVE_TYPE_SUFFIX}
 };
 
 static std::string common_speculative_get_devices_str(const std::vector<ggml_backend_dev_t> & devices) {
@@ -3295,6 +3299,105 @@ struct common_speculative_impl_ngram_cache : public common_speculative_impl {
     }
 };
 
+struct common_speculative_impl_suffix : public common_speculative_impl {
+    struct seq_info {
+        common_spec::SuffixDrafter drafter{3, 64, 1u << 19};
+        common_spec::DraftPolicy policy{common_spec::DraftPolicy::kMaxT};
+        size_t n_fed = 0;
+        int last_t = 0;
+        int last_match = 0;
+        std::chrono::steady_clock::time_point round_start{};
+        bool has_round_start = false;
+    };
+
+    std::vector<seq_info> sinfos;
+
+    explicit common_speculative_impl_suffix(uint32_t n_seq)
+        : common_speculative_impl(COMMON_SPECULATIVE_TYPE_SUFFIX, n_seq, common_spec::DraftPolicy::kMaxT - 1)
+        , sinfos(n_seq)
+    {
+        SPC_TRC("%s", "adding speculative implementation 'suffix'\n");
+    }
+
+    void begin(llama_seq_id seq_id, const llama_tokens & prompt) override {
+        auto & sinfo = sinfos[seq_id];
+        sinfo.drafter.reset();
+        sinfo.n_fed = 0;
+        sinfo.last_t = 0;
+        sinfo.last_match = 0;
+        sinfo.has_round_start = false;
+        if (!prompt.empty()) {
+            sinfo.drafter.append(prompt.data(), prompt.size());
+            sinfo.n_fed = prompt.size();
+        }
+    }
+
+    bool process(const common_batch & /*batch*/) override {
+        return true;
+    }
+
+    void draft(common_speculative_draft_params_vec & dparams) override {
+        assert(dparams.size() == n_seq);
+
+        for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+            auto & dp = dparams[seq_id];
+            if (!dp.drafting) {
+                continue;
+            }
+
+            auto & sinfo = sinfos[seq_id];
+            const auto & prompt = *dp.prompt;
+
+            if (prompt.size() + 1 < sinfo.n_fed) {
+                sinfo.drafter.reset();
+                sinfo.n_fed = 0;
+            }
+            if (sinfo.n_fed < prompt.size()) {
+                sinfo.drafter.append(prompt.data() + sinfo.n_fed, prompt.size() - sinfo.n_fed);
+                sinfo.n_fed = prompt.size();
+            }
+            if (sinfo.n_fed == prompt.size()) {
+                sinfo.drafter.append(dp.id_last);
+                sinfo.n_fed = prompt.size() + 1;
+            }
+
+            constexpr int max_k = common_spec::DraftPolicy::kMaxT - 1;
+            int32_t buf[max_k];
+            const int k = sinfo.drafter.propose(max_k, buf);
+            const int match = sinfo.drafter.last_match();
+            if (k > 0) {
+                const auto pk = sinfo.policy.choose(1, k, match);
+                if (pk.lookup && pk.t > 1) {
+                    const int n_take = std::min(k, pk.t - 1);
+                    dp.result->assign(buf, buf + n_take);
+                    sinfo.last_t = n_take + 1;
+                    sinfo.last_match = match;
+                    sinfo.round_start = std::chrono::steady_clock::now();
+                    sinfo.has_round_start = true;
+                }
+            }
+        }
+    }
+
+    void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) override {
+        if (is_other) {
+            return;
+        }
+        auto & sinfo = sinfos[seq_id];
+        if (sinfo.last_t <= 1) {
+            return;
+        }
+        double round_ms = 0.0;
+        if (sinfo.has_round_start) {
+            const auto dt = std::chrono::steady_clock::now() - sinfo.round_start;
+            round_ms = std::chrono::duration<double, std::milli>(dt).count();
+        }
+        sinfo.policy.observe(true, sinfo.last_t, n_accepted, sinfo.last_match, round_ms);
+        sinfo.last_t = 0;
+        sinfo.has_round_start = false;
+    }
+};
+
 struct common_speculative {
     common_speculative_draft_params_vec dparams;
 
@@ -3366,6 +3469,7 @@ std::string common_speculative_type_to_str(common_speculative_type type) {
         case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V:      return "ngram-map-k4v";
         case COMMON_SPECULATIVE_TYPE_NGRAM_MOD:          return "ngram-mod";
         case COMMON_SPECULATIVE_TYPE_NGRAM_CACHE:        return "ngram-cache";
+        case COMMON_SPECULATIVE_TYPE_SUFFIX:             return "suffix";
         default:                                         return "unknown";
     }
 }
@@ -3469,6 +3573,9 @@ int32_t common_speculative_n_max(const common_params_speculative * spec) {
                 break;
             case COMMON_SPECULATIVE_TYPE_NGRAM_CACHE:
                 n_max = std::max(n_max, (int32_t) 8);
+                break;
+            case COMMON_SPECULATIVE_TYPE_SUFFIX:
+                n_max = std::max(n_max, (int32_t) (common_spec::DraftPolicy::kMaxT - 1));
                 break;
             case COMMON_SPECULATIVE_TYPE_NONE:
             case COMMON_SPECULATIVE_TYPE_COUNT:
@@ -3861,7 +3968,7 @@ common_speculative * common_speculative_init(common_params_speculative & params,
         };
 
         // when adding a new type - update here the logic above
-        static_assert(COMMON_SPECULATIVE_TYPE_COUNT == 14);
+        static_assert(COMMON_SPECULATIVE_TYPE_COUNT == 15);
 
         // this list here defines the priority of the speculators
         // the one with highest priority are listed first
@@ -3870,6 +3977,7 @@ common_speculative * common_speculative_init(common_params_speculative & params,
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V);
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_NGRAM_MOD);
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_NGRAM_CACHE);
+        add_config_if_enabled(COMMON_SPECULATIVE_TYPE_SUFFIX);
 
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE);
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3,       params.draft.ctx_dft != nullptr);
@@ -3984,6 +4092,10 @@ common_speculative * common_speculative_init(common_params_speculative & params,
                 impls.push_back(create_state_ngram_cache(config, n_seq));
                 break;
             }
+            case COMMON_SPECULATIVE_TYPE_SUFFIX: {
+                impls.push_back(std::make_unique<common_speculative_impl_suffix>(n_seq));
+                break;
+            }
             default:
                 break;
         }
@@ -4003,6 +4115,7 @@ common_speculative * common_speculative_init(common_params_speculative & params,
             case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V:
             case COMMON_SPECULATIVE_TYPE_NGRAM_MOD:
             case COMMON_SPECULATIVE_TYPE_NGRAM_CACHE:
+            case COMMON_SPECULATIVE_TYPE_SUFFIX:
                 return false;
             default:
                 return true;
