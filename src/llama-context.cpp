@@ -1785,7 +1785,8 @@ void llama_context::sched_reserve() {
     int n_inputs_tg        = -1;
     int n_input_tensors_tg = -1;
 
-    const uint32_t n_outputs_pp = std::min(n_tokens, cparams.n_outputs_max);
+    const uint32_t n_mtp_full   = mtp_full_reserve_tokens(n_tokens);
+    const uint32_t n_outputs_pp = n_mtp_full > 0 ? 0 : std::min(n_tokens, cparams.n_outputs_max);
     const uint32_t n_outputs_draft = std::min(n_tokens_draft, cparams.n_outputs_max);
 
     // reserve pp (prompt processing) graph first so that buffers are only allocated once
@@ -1815,6 +1816,19 @@ void llama_context::sched_reserve() {
         n_inputs_pp        = get_gf_res_reserve()->inputs.size();
         n_input_tensors_pp = this->n_input_tensors;
 
+        graph_has_logits = get_gf_res_reserve()->get_logits() != nullptr;
+    }
+
+    if (n_mtp_full > 0) {
+        std::vector<size_t> sizes(backend_ptrs.size(), 0);
+        auto * gf = graph_reserve(n_mtp_full, n_seqs, n_seqs, mctx.get(),
+                model.no_alloc(), model.no_alloc() ? sizes.data() : nullptr, packed_kq_mask);
+        if (!gf) {
+            throw std::runtime_error("failed to allocate compute buffers for the MTP block");
+        }
+        for (size_t i = 0; i < sizes.size() && model.no_alloc(); ++i) {
+            backend_buf_exp_size[i] = std::max(backend_buf_exp_size[i], sizes[i]);
+        }
         graph_has_logits = get_gf_res_reserve()->get_logits() != nullptr;
     }
 
@@ -2071,9 +2085,13 @@ bool llama_context::memory_update(bool optimize) {
         const uint32_t n_seqs = cparams.n_seq_max;
         const uint32_t n_tokens = std::min(cparams.n_ctx, cparams.n_ubatch);
 
-        const uint32_t n_outputs_max = std::min(n_tokens, cparams.n_outputs_max);
+        const uint32_t n_mtp_full    = mtp_full_reserve_tokens(n_tokens);
+        const uint32_t n_outputs_max = n_mtp_full > 0 ? 0 : std::min(n_tokens, cparams.n_outputs_max);
 
         auto * gf = graph_reserve(n_tokens, n_seqs, n_outputs_max, mctx.get(), /*split_only =*/ false, nullptr, kq_mask_packed_reachable());
+        if (gf && n_mtp_full > 0) {
+            gf = graph_reserve(n_mtp_full, n_seqs, n_seqs, mctx.get(), /*split_only =*/ false, nullptr, kq_mask_packed_reachable());
+        }
         if (!gf) {
             LLAMA_LOG_ERROR("%s: failed to reserve graph after the memory update\n", __func__);
         }
@@ -4528,11 +4546,19 @@ static void ubatch_prepare_reserve(
     }
 }
 
+uint32_t llama_context::mtp_full_reserve_tokens(uint32_t n_tokens) const {
+    const int32_t n_min = llama_mtp_kv_only_min();
+    if (cparams.ctx_type != LLAMA_CONTEXT_TYPE_MTP || model.arch != LLM_ARCH_QWEN4EXP || n_min <= 0 || n_tokens < (uint32_t) n_min) {
+        return 0;
+    }
+    return (uint32_t) n_min;
+}
+
 ggml_cgraph * llama_context::graph_reserve(
         uint32_t n_tokens, uint32_t n_seqs, uint32_t n_outputs_l, const llama_memory_context_i * mctx, bool split_only, size_t * sizes,
         bool packed_kq_mask, bool reserve_injection) {
     LLAMA_LOG_DEBUG("%s: reserving a graph for ubatch with n_tokens = %4u, n_seqs = %2u, n_outputs = %4u\n", __func__, n_tokens, n_seqs, n_outputs_l);
-    GGML_ASSERT(n_outputs_l >= 1);
+    GGML_ASSERT(n_outputs_l >= 1 || mtp_full_reserve_tokens(n_tokens) > 0);
 
     if (n_tokens % n_seqs != 0) {
         n_tokens = ((n_tokens + (n_seqs - 1)) / n_seqs) * n_seqs; // round to next multiple of n_seqs
@@ -4598,7 +4624,8 @@ ggml_cgraph * llama_context::graph_reserve(
     }
 
     // check the graph before scheduling: cross-backend copies break the producer chain that the check follows
-    if (!hadamard_verified && gf && (!model.hdmd.rot.empty() || !model.hdmd.inv.empty())) {
+    const bool mtp_kv_only_graph = n_outputs_l == 0 && mtp_full_reserve_tokens(n_tokens) > 0;
+    if (!hadamard_verified && !mtp_kv_only_graph && gf && (!model.hdmd.rot.empty() || !model.hdmd.inv.empty())) {
         llama_verify_hadamard_graph(gf, model.hdmd.rot, model.hdmd.inv, moe_cache.get());
         hadamard_verified = true;
     }

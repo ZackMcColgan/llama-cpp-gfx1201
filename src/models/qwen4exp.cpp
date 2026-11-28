@@ -1419,15 +1419,18 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
 
     res->add_input(std::move(inp));
 
+    const int  kv_only_min = llama_mtp_kv_only_min();
+    const bool kv_only     = kv_only_min > 0 && n_outputs == 0 && n_tokens >= kv_only_min;
+
     ggml_tensor * inp_pos     = build_inp_pos();
-    ggml_tensor * inp_out_ids = build_inp_out_ids();
+    ggml_tensor * inp_out_ids = kv_only ? nullptr : build_inp_out_ids();
 
     // The MTP context is a hybrid-idx memory when the sparse draft is on (create_memory reads the
     // same switch), so the draft head can use the same sparse attention path as the trunk - one QSA
     // call per target chunk, as the reference does.  Otherwise it stays a plain KV cache.
     llm_graph_input_attn_kv * inp_attn = nullptr;
     const llama_memory_hybrid_idx_context * mctx_hyb = nullptr;
-    if (qwen4exp_mtp_sparse_enabled() && hparams.indexer_head_size > 0) {
+    if (qwen4exp_mtp_sparse_enabled() && cparams.spec_draft_kv_window <= 0 && hparams.indexer_head_size > 0) {
         auto * inp_hyb = build_inp_mem_hybrid();
         const auto * m = static_cast<const llama_memory_hybrid_idx_context *>(inp_hyb->mctx);
         if (m->get_idx() != nullptr) {
@@ -1466,7 +1469,17 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
     ggml_tensor * concat = ggml_concat(ctx0, e_norm, h_norm, /*dim=*/ 0);
     cb(concat, "mtp_concat", il);
 
-    ggml_tensor * res_hc = build_lora_mm(layer.nextn.eh_proj, concat, layer.nextn.eh_proj_s);
+    static const bool eh_gemm = [] {
+        const char * env = getenv("LLAMA_MTP_EH_GEMM");
+        return env == nullptr || atoi(env) != 0;
+    }();
+    ggml_tensor * res_hc = nullptr;
+    if (eh_gemm && kv_only) {
+        res_hc = build_lora_mm(layer.nextn.eh_proj, ggml_reshape_2d(ctx0, concat, 2 * n_embd, hc * n_tokens), layer.nextn.eh_proj_s);
+        res_hc = ggml_reshape_3d(ctx0, res_hc, n_embd, hc, n_tokens);
+    } else {
+        res_hc = build_lora_mm(layer.nextn.eh_proj, concat, layer.nextn.eh_proj_s);
+    }
     cb(res_hc, "mtp_eh_proj", il);
 
     ggml_tensor * inject = nullptr;
@@ -1474,6 +1487,11 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
             layer.hc_attn_norm, layer.hc_attn_down, layer.hc_attn_up, layer.hc_attn_inject,
             layer.hc_attn_down_inject, &inject, il);
     cb(cur, "mtp_hc_attn_pre", il);
+
+    if (kv_only) {
+        build_layer_attn_store_kv(inp_attn, cur, inp_pos, sections, il);
+        return;
+    }
 
     // ---- dense attention, mirroring the trunk's full-attention branch ----
     const int64_t n_embd_head = hparams.n_embd_head_v();
@@ -2902,6 +2920,49 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
     cb(cur, "attn_output", il);
 
     return cur;
+}
+
+void llama_model_qwen4exp::graph::build_layer_attn_store_kv(
+        llm_graph_input_attn_kv * inp,
+        ggml_tensor *             cur,
+        ggml_tensor *             inp_pos,
+        int *                     sections,
+        int                       il) {
+    const int64_t n_embd_head = hparams.n_embd_head_v();
+    GGML_ASSERT(n_embd_head == hparams.n_embd_head_k());
+
+    ggml_tensor * Kcur = build_lora_mm(model.layers[il].wk, cur, model.layers[il].wk_s);
+    cb(Kcur, "Kcur", il);
+
+    ggml_tensor * Vcur = build_lora_mm(model.layers[il].wv, cur, model.layers[il].wv_s);
+    cb(Vcur, "Vcur", il);
+
+    Kcur = ggml_reshape_3d(ctx0, Kcur, n_embd_head, n_head_kv, n_tokens);
+    Kcur = build_norm(Kcur, model.layers[il].attn_k_norm, nullptr, LLM_NORM_RMS, il);
+    cb(Kcur, "Kcur_normed", il);
+
+    Vcur = ggml_reshape_3d(ctx0, Vcur, n_embd_head, n_head_kv, n_tokens);
+
+    Kcur = ggml_rope_multi(
+            ctx0, Kcur, inp_pos, nullptr,
+            n_rot, sections, rope_type, n_ctx_orig, freq_base, freq_scale,
+            ext_factor, attn_factor, beta_fast, beta_slow);
+
+    cb(Kcur, "Kcur", il);
+    cb(Vcur, "Vcur", il);
+
+    if (il < (int) inp->self_k_rot.size() && inp->self_k_rot[il]) {
+        Kcur = llama_mul_mat_hadamard(ctx0, Kcur, inp->self_k_rot[il]);
+    }
+    if (il < (int) inp->self_v_rot.size() && inp->self_v_rot[il]) {
+        Vcur = llama_mul_mat_hadamard(ctx0, Vcur, inp->self_v_rot[il]);
+    }
+
+    ggml_build_forward_expand(gf, Vcur);
+    ggml_build_forward_expand(gf, Kcur);
+
+    ggml_build_forward_expand(gf, inp->mctx->cpy_k(ctx0, Kcur, inp->get_k_idxs(), il));
+    ggml_build_forward_expand(gf, inp->mctx->cpy_v(ctx0, Vcur, inp->get_v_idxs(), il));
 }
 
 ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(

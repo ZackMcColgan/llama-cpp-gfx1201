@@ -3846,10 +3846,11 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                 // LLAMA_MTP_SPARSE=0 restores the plain cache + dense draft attention;
                 // graph_mtp reads the same env, so the memory type and the graph routing cannot
                 // disagree.
-                static const bool mtp_sparse = [] {
+                static const bool mtp_sparse_env = [] {
                     const char * env = getenv("LLAMA_MTP_SPARSE");
                     return env == nullptr || std::atoi(env) != 0;
                 }();
+                const bool mtp_sparse = mtp_sparse_env && cparams.spec_draft_kv_window <= 0;
                 const bool mtp_on_hybrid_qwen =
                     params.ctx_type == LLAMA_CONTEXT_TYPE_MTP &&
                     (arch == LLM_ARCH_QWEN3NEXT || arch == LLM_ARCH_QWEN35 || arch == LLM_ARCH_QWEN35MOE ||

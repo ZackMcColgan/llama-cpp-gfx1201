@@ -1364,7 +1364,7 @@ static common_draft_reserve common_draft_reserve_derive(const common_params & pa
     return common_draft_reserve_estimate(
             mtp_shared ? params.model.path : params.speculative.draft.mparams.path,
             params.n_ctx,
-            mtp_shared ? n_ubatch_dft : params.n_ubatch,
+            params.speculative.has_mtp() ? n_ubatch_dft : params.n_ubatch,
             params.cache_type_k, params.cache_type_v,
             mtp_shared,
             (uint32_t) params.n_parallel, params.kv_unified,

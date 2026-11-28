@@ -465,6 +465,9 @@ struct common_params_speculative {
         return synth_len != -1.0 || !synth_rates.empty();
     }
 
+    // cap on the rollback snapshot slots, -1 = follow draft.n_max (see need_n_rs_seq)
+    int32_t n_rs_seq_max = -1;
+
     uint32_t need_n_rs_seq() const {
         bool needs_rs_seq = has_mtp() || std::any_of(types.begin(), types.end(), [](auto t) {
             return t == COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3  ||
@@ -474,7 +477,12 @@ struct common_params_speculative {
                    t == COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR;
         });
 
-        return needs_rs_seq ? draft.n_max : 0u;
+        if (!needs_rs_seq) {
+            return 0u;
+        }
+
+        const int32_t n = n_rs_seq_max >= 0 ? std::min(n_rs_seq_max, draft.n_max) : draft.n_max;
+        return (uint32_t) std::max(0, n);
     }
 };
 

@@ -290,6 +290,9 @@ private:
 
     ggml_backend_t backend_from_dev(ggml_backend_dev_t dev) const;
 public:
+    // a qwen4exp MTP draft builds only a K/V store for large output-less ubatches: the token count at which to
+    // reserve its full block, the large ubatch being reserved without outputs (0 = reserve as usual)
+    uint32_t mtp_full_reserve_tokens(uint32_t n_tokens) const;
 private:
     // pinned host rows of the host layer-input extraction path (issue #240: allocated on first use only, so a
     // context that never extracts does not reserve n_embd x n_batch floats of pinned memory per enabled layer)

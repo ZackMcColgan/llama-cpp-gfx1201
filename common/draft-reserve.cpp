@@ -198,8 +198,11 @@ common_draft_reserve common_draft_reserve_estimate(const std::string & path,
     }
 
     // declared indexer key cache (QSA / DFlash-style sparse attention): one more k row per layer
+    // A windowed dense MTP draft (n_nextn > 0 with draft_kv_window > 0) uses a plain KV cache without an indexer.
     uint32_t idx_len = 0, idx_heads = 0;
-    const bool have_indexer = read_u32_max(g, arch + ".attention.indexer.key_length", idx_len) &&
+    const bool mtp_windowed = (shares_model || n_nextn > 0) && draft_kv_window > 0;
+    const bool have_indexer = !mtp_windowed &&
+                             read_u32_max(g, arch + ".attention.indexer.key_length", idx_len) &&
                              read_u32_max(g, arch + ".attention.indexer.head_count", idx_heads);
 
     // KV layers the draft OWNS.  A `shared_kv_layers` draft (gemma4-assistant) does not allocate its own K/V at
@@ -239,7 +242,8 @@ common_draft_reserve common_draft_reserve_estimate(const std::string & path,
     // under-charge the reserve by `(n_seq_max - 1) x (win + n_ubatch)` cells (the direction the header calls
     // dangerous).  An un-windowed estimate already returns `n_ctx` cells, which IS the total.
     uint32_t draft_win = 0;
-    const uint32_t draft_cells = shares_model
+    const bool is_mtp = shares_model || n_nextn > 0;
+    const uint32_t draft_cells = is_mtp
                                ? llama_spec_draft_kv_cells(n_ctx, n_ubatch, n_seq_max, kv_unified, draft_kv_window,
                                                            &draft_win)
                                : 0;
