@@ -686,36 +686,58 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
             ple_rows = ple_w->tensor->ne[1];
         }
 
+        if (params.ple_on_disk && ple_w != nullptr && !ml.files.empty()) {
+            llama_ple_disk::params dp;
+            dp.n_threads   = params.ple_io_threads;
+            dp.cache_bytes = params.ple_cache_mb > 0 ? (size_t) params.ple_cache_mb << 20 : 0;
+            dp.direct_io   = params.ple_direct_io;
+            try {
+                ple_disk = std::make_shared<llama_ple_disk>(ml.files[ple_w->idx]->path(), ple_w->offs,
+                                                            ple_w->tensor->type, ple_w->tensor->ne[0], ple_rows, dp);
+            } catch (const std::exception & e) {
+                LLAMA_LOG_WARN("%s: --ngram-on-disk direct reader unavailable (%s); falling back to lazy mmap\n",
+                               __func__, e.what());
+                ple_disk.reset();
+            }
+            if (ple_disk) {
+                LLAMA_LOG_INFO("%s: PLE n-gram table stays on disk: %s\n", __func__, ple_disk->describe().c_str());
+                ml.lazy.add_range(ple_name, *ple_w);
+                per_layer_tok_embd = create_tensor(tn(LLM_TENSOR_PER_LAYER_TOKEN_EMBD, "weight"),
+                                                   { hparams.ple_head_dim, ple_rows }, TENSOR_SKIP_MANAGED);
+            }
+        }
+        if (!ple_disk) {
 #if LLAMA_LAZY_READER_POSIX
-        if (ml.lazy.managed_budget > 0 && ple_w != nullptr) {
-            // managed path: cache the rows on demand in a fixed-size host buffer.
-            // the tensor itself is never materialized; the reader reads straight
-            // from the file with pread()
-            const int64_t row_nelems = ple_w->tensor->ne[0];
-            const size_t  row_bytes  = (size_t) row_nelems * ggml_type_size(ple_w->tensor->type)
-                                                    / ggml_blck_size(ple_w->tensor->type);
-            GGML_ASSERT(row_nelems % ggml_blck_size(ple_w->tensor->type) == 0);
-            lazy_reader = std::make_shared<llama_lazy_reader>(llama_lazy_reader::config{
-                /*fd*/         dup(ml.files[ple_w->idx]->file_id()),
-                /*data_offs*/  ple_w->offs,
-                /*row_bytes*/  row_bytes,
-                /*n_rows*/     (uint64_t) ple_rows,
-                /*type*/       ple_w->tensor->type,
-                /*row_nelems*/ row_nelems,
-                /*budget*/     ml.lazy.managed_budget,
-            });
-            // keep the ggml tensor for metadata/counts only; its data is never loaded.
-            // the range must also stay out of the load-time WILLNEED prefetch (the
-            // kernel would fault the whole table in), so record it as a lazy range
-            ml.lazy.add_range(ple_name, *ple_w);
-            per_layer_tok_embd = create_tensor(tn(LLM_TENSOR_PER_LAYER_TOKEN_EMBD, "weight"),
-                                               { hparams.ple_head_dim, ple_rows }, TENSOR_SKIP_MANAGED);
-        } else
+            if (ml.lazy.managed_budget > 0 && ple_w != nullptr) {
+                // managed path: cache the rows on demand in a fixed-size host buffer.
+                // the tensor itself is never materialized; the reader reads straight
+                // from the file with pread()
+                const int64_t row_nelems = ple_w->tensor->ne[0];
+                const size_t  row_bytes  = (size_t) row_nelems * ggml_type_size(ple_w->tensor->type)
+                                                        / ggml_blck_size(ple_w->tensor->type);
+                GGML_ASSERT(row_nelems % ggml_blck_size(ple_w->tensor->type) == 0);
+                lazy_reader = std::make_shared<llama_lazy_reader>(llama_lazy_reader::config{
+                    /*fd*/         dup(ml.files[ple_w->idx]->file_id()),
+                    /*data_offs*/  ple_w->offs,
+                    /*row_bytes*/  row_bytes,
+                    /*n_rows*/     (uint64_t) ple_rows,
+                    /*type*/       ple_w->tensor->type,
+                    /*row_nelems*/ row_nelems,
+                    /*budget*/     ml.lazy.managed_budget,
+                });
+                // keep the ggml tensor for metadata/counts only; its data is never loaded.
+                // the range must also stay out of the load-time WILLNEED prefetch (the
+                // kernel would fault the whole table in), so record it as a lazy range
+                ml.lazy.add_range(ple_name, *ple_w);
+                per_layer_tok_embd = create_tensor(tn(LLM_TENSOR_PER_LAYER_TOKEN_EMBD, "weight"),
+                                                   { hparams.ple_head_dim, ple_rows }, TENSOR_SKIP_MANAGED);
+            } else
 #endif // LLAMA_LAZY_READER_POSIX
-        {
-            per_layer_tok_embd = create_tensor(tn(LLM_TENSOR_PER_LAYER_TOKEN_EMBD, "weight"),
-                                               { hparams.ple_head_dim, ple_rows },
-                                               ml.files.empty() ? 0 : TENSOR_READ_LAZY);
+            {
+                per_layer_tok_embd = create_tensor(tn(LLM_TENSOR_PER_LAYER_TOKEN_EMBD, "weight"),
+                                                   { hparams.ple_head_dim, ple_rows },
+                                                   ml.files.empty() ? 0 : TENSOR_READ_LAZY);
+            }
         }
         // an FP8 table keeps its checkpoint bytes, so its per-tensor scale is applied after the gather
         per_layer_tok_embd_s = create_tensor(tn(LLM_TENSOR_PER_LAYER_TOKEN_EMBD, "scale"), { 1 }, TENSOR_NOT_REQUIRED);
@@ -3278,6 +3300,10 @@ void llm_graph_input_ple::set_input(const llama_ubatch * ubatch) {
                     n_tokens, pmodel.lazy_reader->hits(), pmodel.lazy_reader->misses(),
                     pmodel.lazy_reader->bytes_read());
         }
+    } else if (pmodel.ple_disk) {
+        emb_scratch.resize(idx.size() * pmodel.hparams.ple_head_dim);
+        pmodel.ple_disk->gather(idx.data(), idx.size(), emb_scratch.data());
+        ggml_backend_tensor_set(emb, emb_scratch.data(), 0, emb_scratch.size()*sizeof(float));
     } else if (emb != nullptr) {
         // host-resident table (memory-mapped or in RAM): gather it here, exactly as the
         // CPU get_rows would (same to_float dequant), so that no CPU get_rows node cuts
@@ -3453,7 +3479,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_inp_ple(
             cparams.n_threads_batch > 0 ? (int) cparams.n_threads_batch : 8);
 
     const auto & pmodel = static_cast<const llama_model_qwen4exp &>(model);
-    if (pmodel.lazy_reader) {
+    if (pmodel.lazy_reader || pmodel.ple_disk) {
         // managed path: no gather node in the graph; set_input fills this tensor
         // with the dequantized rows (the layout matches the get_rows output below)
         ple_inp->emb = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32,

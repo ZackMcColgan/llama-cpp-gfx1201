@@ -4,6 +4,7 @@
 #include "llama-graph.h"
 #include "llama-model-loader.h"
 #include "llama-lazy-reader.h"
+#include "llama-ple-disk.h"
 
 // note: almost all graphs require at least sqrtf, so include cmath globally
 #include <cmath>
@@ -3025,6 +3026,7 @@ struct llama_model_qwen4exp : public llama_model_base {
     // non-null in managed mode: the PLE n-gram table is cached on demand in a
     // fixed-size host buffer instead of being mmap'd
     std::shared_ptr<llama_lazy_reader> lazy_reader;
+    std::shared_ptr<llama_ple_disk>    ple_disk;
 };
 
 struct llama_model_qwen35moe : public llama_model_base {

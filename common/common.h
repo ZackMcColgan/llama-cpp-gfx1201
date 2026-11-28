@@ -570,6 +570,10 @@ struct common_params {
     enum llama_load_mode  load_mode  = LLAMA_LOAD_MODE_AUTO; // how to load the model
 
     enum llama_lazy_mode lazy_mode = LLAMA_LAZY_MODE_AUTO; // on-demand reading of tensors marked by the arch
+    bool    ple_on_disk    = false;
+    bool    ple_direct_io  = true;
+    int32_t ple_io_threads = 64;
+    int32_t ple_cache_mb   = 256;
 
     // how host-resident expert weights (`-ncmoe`/`-cmoe`) are backed when the model is mmap'd
     enum llama_host_experts_mode host_experts_mode = LLAMA_HOST_EXPERTS_MODE_AUTO;

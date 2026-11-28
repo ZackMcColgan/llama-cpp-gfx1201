@@ -4240,6 +4240,8 @@ llama_model_params llama_model_default_params() {
         /*.split_mode                  =*/ LLAMA_SPLIT_MODE_LAYER,
         /*.load_mode                   =*/ LLAMA_LOAD_MODE_AUTO,
         /*.lazy_mode                   =*/ LLAMA_LAZY_MODE_AUTO,
+        /*.ple_io_threads              =*/ 64,
+        /*.ple_cache_mb                =*/ 256,
         /*.host_experts_mode           =*/ LLAMA_HOST_EXPERTS_MODE_PINNED,
         /*.host_experts_limit_gib      =*/ -1,
         /*.main_gpu                    =*/ 0,
@@ -4254,6 +4256,8 @@ llama_model_params llama_model_default_params() {
         /*.no_host                     =*/ false,
         /*.no_alloc                    =*/ false,
         /*.load_mtp                    =*/ false,
+        /*.ple_on_disk                 =*/ false,
+        /*.ple_direct_io               =*/ true,
         /*.allow_nextn_cpu_offload     =*/ false,
     };
 

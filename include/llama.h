@@ -381,6 +381,10 @@ extern "C" {
 
         enum llama_lazy_mode lazy_mode; // on-demand reading of tensors marked by the arch
 
+        // n-gram hash-embedding table kept on disk (see ple_on_disk below)
+        int32_t ple_io_threads; // parallel pread / overlapped ReadFile workers
+        int32_t ple_cache_mb;   // in-memory cache of recently read rows, 0 disables
+
         // how the host-resident expert weights (`-ncmoe`/`-cmoe`) are backed; see llama_host_experts_mode
         enum llama_host_experts_mode host_experts_mode;
 
@@ -428,6 +432,8 @@ extern "C" {
         bool no_host;         // bypass host buffer allowing extra buffers to be used
         bool no_alloc;        // only load metadata and simulate memory allocations
         bool load_mtp;        // whether to load MTP layers
+        bool ple_on_disk;     // keep per_layer_token_embd on disk and gather rows via llama_ple_disk
+        bool ple_direct_io;   // use FILE_FLAG_NO_BUFFERING / O_DIRECT for llama_ple_disk
         bool allow_nextn_cpu_offload; // let a CPU expert override match an appended nextn/MTP layer
                                       // (the SPECULATIVE head).  Default false: the main model's
                                       // -ncmoe/-cmoe never offloads the head.  A separately loaded MTP
