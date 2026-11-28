@@ -310,7 +310,7 @@ static bool qwen4exp_kv_streams(const llama_memory_hybrid_idx_context * mctx, in
 // tensor-parallel device to accept the op, so this query *is* the meta-split safety condition -
 // which the device-mismatch fused-op probe cannot express, because a QSA node only exists once the
 // cache is deeper than the indexer selection width, so a reserve-time probe graph never has one.
-static bool qsa_op_supported(const llama_model & model, const llama_hparams & hparams, int il, ggml_type type_kv) {
+static bool qsa_op_supported(const llama_model & model, const llama_hparams & hparams, int il, ggml_type type_k, ggml_type type_v) {
     ggml_backend_dev_t dev = model.dev_layer(il);
     if (dev == nullptr) {
         return false;
@@ -329,8 +329,8 @@ static bool qsa_op_supported(const llama_model & model, const llama_hparams & hp
     // minimal shapes: the back-end predicate reads the source types and the head size (D) only
     const int64_t D = hparams.n_embd_head_k(il);
     ggml_tensor * q   = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, D,       1, 1, 1);
-    ggml_tensor * k   = ggml_new_tensor_4d(ctx, type_kv,       D,       1, 1, 1);
-    ggml_tensor * v   = ggml_new_tensor_4d(ctx, type_kv,       D,       1, 1, 1);
+    ggml_tensor * k   = ggml_new_tensor_4d(ctx, type_k,        D,       1, 1, 1);
+    ggml_tensor * v   = ggml_new_tensor_4d(ctx, type_v,        D,       1, 1, 1);
     ggml_tensor * idx = ggml_new_tensor_4d(ctx, GGML_TYPE_I32, 1,       1, 1, 1);
     ggml_tensor * msk = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, 1,       1, 1, 1);
 
@@ -347,7 +347,7 @@ static bool qsa_op_supported(const llama_model & model, const llama_hparams & hp
 // so a device that cannot run it takes the dense masked path (exactly LLAMA_QSA_SPARSE_FA=0)
 // instead of aborting.  Under -sm tensor model.dev_layer() is the Meta device, whose supports_op()
 // requires EVERY child to accept, so this is also the tensor-split safety condition.
-static bool qsa_derived_vis_supported(const llama_model & model, const llama_hparams & hparams, int il, ggml_type type_kv) {
+static bool qsa_derived_vis_supported(const llama_model & model, const llama_hparams & hparams, int il, ggml_type type_k, ggml_type type_v) {
     ggml_backend_dev_t dev = model.dev_layer(il);
     if (dev == nullptr) {
         return false;
@@ -366,8 +366,8 @@ static bool qsa_derived_vis_supported(const llama_model & model, const llama_hpa
     // minimal shapes: the back-end predicate reads the source types and the head size (D) only
     const int64_t D = hparams.n_embd_head_k(il);
     ggml_tensor * q        = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, D,       1, 1, 1);
-    ggml_tensor * k        = ggml_new_tensor_4d(ctx, type_kv,       D,       1, 1, 1);
-    ggml_tensor * v        = ggml_new_tensor_4d(ctx, type_kv,       D,       1, 1, 1);
+    ggml_tensor * k        = ggml_new_tensor_4d(ctx, type_k,        D,       1, 1, 1);
+    ggml_tensor * v        = ggml_new_tensor_4d(ctx, type_v,        D,       1, 1, 1);
     ggml_tensor * idx      = ggml_new_tensor_4d(ctx, GGML_TYPE_I32, 1,       1, 1, 1);
     ggml_tensor * cell_vis = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 1,       1);
     ggml_tensor * q_vis    = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 1,       1);
@@ -386,7 +386,7 @@ static bool qsa_derived_vis_supported(const llama_model & model, const llama_hpa
 // will not read them is pure waste (issue #60's r17+qsa3-off headroom).  Under -sm tensor
 // model.dev_layer() is the Meta device, whose supports_op() requires EVERY child to accept, so
 // the probe is also the tensor-parallel safety condition.
-static bool qsa3_op_supported(const llama_model & model, const llama_hparams & hparams, int il, ggml_type type_kv) {
+static bool qsa3_op_supported(const llama_model & model, const llama_hparams & hparams, int il, ggml_type type_k, ggml_type type_v) {
     ggml_backend_dev_t dev = model.dev_layer(il);
     if (dev == nullptr) {
         return false;
@@ -409,8 +409,8 @@ static bool qsa3_op_supported(const llama_model & model, const llama_hparams & h
     const int64_t gqa  = hparams.n_head_kv(il) != 0 ? (int64_t) hparams.n_head(il) / hparams.n_head_kv(il) : 0;
     const int64_t n_kv = 4;
     ggml_tensor * q   = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, D,       128, gqa, 1);
-    ggml_tensor * k   = ggml_new_tensor_4d(ctx, type_kv,       D,       n_kv, 1,  1);
-    ggml_tensor * v   = ggml_new_tensor_4d(ctx, type_kv,       D,       n_kv, 1,  1);
+    ggml_tensor * k   = ggml_new_tensor_4d(ctx, type_k,        D,       n_kv, 1,  1);
+    ggml_tensor * v   = ggml_new_tensor_4d(ctx, type_v,        D,       n_kv, 1,  1);
     ggml_tensor * idx = ggml_new_tensor_4d(ctx, GGML_TYPE_I32, 1,       128, 1,  1);
     ggml_tensor * msk = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, n_kv,    128, 1,  1);
     ggml_tensor * pk  = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, D,       1,   n_kv, 1);
@@ -1796,7 +1796,7 @@ static bool qwen4exp_qsa_sparse(const llama_model & model, const llama_hparams &
     // the meta split as well.  Any cache type it rejects takes the dense masked path instead
     // (the same path as LLAMA_QSA_SPARSE_FA=0): that path reads the kq mask, so the
     // derived-visibility/mask-elision arm is off with it (qwen4exp_want_derived_vis below).
-    const bool kv_native = qsa_op_supported(model, hparams, il, cparams.type_k);
+    const bool kv_native = qsa_op_supported(model, hparams, il, cparams.type_k, cparams.type_v);
     return enabled && cparams.flash_attn && kv_native;
 }
 
@@ -1807,7 +1807,7 @@ static bool qwen4exp_qsa_sparse(const llama_model & model, const llama_hparams &
 static bool qwen4exp_want_derived_vis(const llama_model & model, const llama_hparams & hparams, int il, const llama_cparams & cparams, int64_t n_tokens) {
     return qwen4exp_derived_bias_mode() != 0 && qwen4exp_derived_vis_enabled() &&
             qwen4exp_qsa_sparse(model, hparams, il, cparams) &&
-            qsa_derived_vis_supported(model, hparams, il, cparams.type_k) &&
+            qsa_derived_vis_supported(model, hparams, il, cparams.type_k, cparams.type_v) &&
             n_tokens > 1 && cparams.causal_attn && !hparams.use_alibi;
 }
 
@@ -2038,7 +2038,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_top_k(
     // every pass.  The attention still reads the mask (qwen4exp_want_derived_vis keeps its own
     // n_tokens > 1 gate), so this changes the top-k only.
     const bool vis_supported = dbias_mode != 0 && qwen4exp_derived_vis_enabled() &&
-            qsa_derived_vis_supported(model, hparams, il, cparams.type_k);
+            qsa_derived_vis_supported(model, hparams, il, cparams.type_k, cparams.type_v);
     const bool derived_vis   = blk_bias && vis_supported;
 
     // env gates (per-process, read once): the fused INDEXER_SCORE op + the incremental derived
@@ -2667,7 +2667,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
         // will not read them (the runtime arch/env policy lives there; issue #59/#60).
         constexpr bool qsa3_pack = LLAMA_QSA3_ENABLE != 0;
         if (qsa3_pack && n_stream == 1 && q_p->ne[1] >= 128 && k_raw->ne[0] == 256 && k_raw->ne[2] % 4 == 0 &&
-            qwen4exp_qsa3_kv_type(k_raw->type) && qsa3_op_supported(model, hparams, il, k_raw->type)) {
+            qwen4exp_qsa3_kv_type(k_raw->type) && qsa3_op_supported(model, hparams, il, k_raw->type, v_raw->type)) {
             // The launcher packs these into the block layouts itself (one fused pass, session 7);
             // the graph only materialises the natural contiguous F16 view [D, n_head_kv, n_kv].
             ggml_tensor * k16 = qsa3_f16_natural(ctx0, k_raw);

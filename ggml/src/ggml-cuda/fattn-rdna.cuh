@@ -265,6 +265,29 @@ static inline int ggml_cuda_fattn_tile_kv_native_type(const ggml_tensor * K, con
     return tk != FATTN_KV_NATIVE_NONE && tk == ggml_cuda_fattn_kv_native_type(V) ? tk : FATTN_KV_NATIVE_NONE;
 }
 
+// Mixed K/V: a q8_0 K with a smaller quantized V (q4_0 / q5_0 / q5_1), each operand read through its own
+// dequant arm.  The MMA kernel takes a native type per operand; the tile kernel has one instance per pair,
+// for head 256 only (ggml_cuda_fattn_tile_kv_mixed_ok).  GGML_CUDA_FA_KV_MIXED=0: off, a mixed pair is then
+// staged through F16 as before.
+static inline bool ggml_cuda_fattn_kv_mixed_native(const ggml_tensor * K, const ggml_tensor * V) {
+    static const bool on = []() {
+        const char * env = getenv("GGML_CUDA_FA_KV_MIXED");
+        return env == nullptr || atoi(env) != 0;
+    }();
+    if (!on || K == nullptr || V == nullptr) {
+        return false;
+    }
+    if (ggml_cuda_fattn_kv_native_type(K) != FATTN_KV_NATIVE_Q8_0) {
+        return false;
+    }
+    const int tv = ggml_cuda_fattn_kv_native_type(V);
+    return tv == FATTN_KV_NATIVE_Q4_0 || tv == FATTN_KV_NATIVE_Q5_0 || tv == FATTN_KV_NATIVE_Q5_1;
+}
+
+static inline bool ggml_cuda_fattn_tile_kv_mixed_ok(const ggml_tensor * K, const ggml_tensor * V) {
+    return ggml_cuda_fattn_kv_mixed_native(K, V) && K->ne[0] == 256 && V->ne[0] == 256;
+}
+
 // The native K/V type a kernel instantiated with `type_KV` reads through the *dequant loaders*
 // (constexpr, because the tile and vec kernels fix their K/V type at compile time).  BF16 and F16 are
 // read through the kernel's own T_KV, so they map to NONE here.
@@ -306,6 +329,9 @@ static inline ggml_type ggml_cuda_fattn_tile_type(const ggml_tensor * K, const g
     if (K->type == GGML_TYPE_BF16 && V->type == GGML_TYPE_BF16 && bf16_mma_hardware_available(cc)) {
         return GGML_TYPE_BF16;
     }
+    if (ggml_cuda_fattn_tile_kv_mixed_ok(K, V)) {
+        return K->type;
+    }
     const int tile_native = ggml_cuda_fattn_tile_kv_native_type(K, V);
     return (tile_native == FATTN_KV_NATIVE_BF16) ? GGML_TYPE_F16
                                                  : ggml_cuda_fattn_native_ggml_type(tile_native);
@@ -338,6 +364,11 @@ static inline bool ggml_cuda_fattn_kv_pair_native_host(int cc, ggml_type type_k,
     // arm only when both operands name the SAME type (the tile kernel has one K/V type parameter).
     const ggml_type tile = ggml_cuda_fattn_tile_type(&k, &v, cc);
     return tile == type_k && tile == type_v;
+}
+
+// The tile instantiation's V type: its K/V type, except for a mixed pair the tile kernel has an instance for.
+static inline ggml_type ggml_cuda_fattn_tile_type_V(const ggml_tensor * K, const ggml_tensor * V, const int cc) {
+    return ggml_cuda_fattn_tile_kv_mixed_ok(K, V) ? V->type : ggml_cuda_fattn_tile_type(K, V, cc);
 }
 
 // Decode/verify band (n_q <= 8) on RDNA4: the whole GQA group is folded into one block
@@ -642,7 +673,8 @@ static inline bool ggml_cuda_fattn_band_wmma_applies(const int cc, const ggml_te
     // is the default since the r6 flip; it is deliberately NOT banded while it is staged, where the
     // whole-cache conversion dominates (that staged case only appears under GGML_CUDA_FA_KV_NATIVE=0).
     const int  kv_native = ggml_cuda_fattn_kv_native_type(K);
-    const bool kv_quant  = kv_native != FATTN_KV_NATIVE_NONE && kv_native == ggml_cuda_fattn_kv_native_type(V);
+    const bool kv_quant  = (kv_native != FATTN_KV_NATIVE_NONE && kv_native == ggml_cuda_fattn_kv_native_type(V)) ||
+        ggml_cuda_fattn_kv_mixed_native(K, V);
     const bool kv_f16    = K->type == GGML_TYPE_F16 && V->type == GGML_TYPE_F16;
     const bool kv_ok     = kv_quant || kv_f16;
 

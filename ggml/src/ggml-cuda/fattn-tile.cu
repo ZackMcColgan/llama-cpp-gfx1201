@@ -11,6 +11,30 @@ static void ggml_cuda_flash_attn_ext_tile_case_type(ggml_backend_cuda_context & 
     // scratch the launcher may stage into cannot disagree.
     const ggml_type tile_type = ggml_cuda_fattn_tile_type(K, V, ggml_cuda_info().devices[ggml_cuda_get_device()].cc);
 
+#ifdef FAST_FP16_AVAILABLE
+    // mixed K/V pairs (instantiated for head 256 only): the V type comes from ggml_cuda_fattn_tile_type_V, the same
+    // function the allocator sizes the F16 scratch with, so the instantiation and the scratch cannot disagree.
+    if constexpr (DKQ == 256 && DV == 256) {
+        const ggml_type tile_type_V = ggml_cuda_fattn_tile_type_V(K, V, ggml_cuda_info().devices[ggml_cuda_get_device()].cc);
+        if (tile_type_V != tile_type) {
+            GGML_ASSERT(tile_type == GGML_TYPE_Q8_0);
+            switch (tile_type_V) {
+                case GGML_TYPE_Q4_0:
+                    ggml_cuda_flash_attn_ext_tile_case<DKQ, DV, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0>(ctx, dst);
+                    return;
+                case GGML_TYPE_Q5_0:
+                    ggml_cuda_flash_attn_ext_tile_case<DKQ, DV, GGML_TYPE_Q8_0, GGML_TYPE_Q5_0>(ctx, dst);
+                    return;
+                case GGML_TYPE_Q5_1:
+                    ggml_cuda_flash_attn_ext_tile_case<DKQ, DV, GGML_TYPE_Q8_0, GGML_TYPE_Q5_1>(ctx, dst);
+                    return;
+                default:
+                    GGML_ABORT("fatal error");
+            }
+        }
+    }
+#endif // FAST_FP16_AVAILABLE
+
     switch (tile_type) {
         case GGML_TYPE_BF16:
             // BF16 K/V is read natively and accumulated in FP32 (native-BF16 hardware only).

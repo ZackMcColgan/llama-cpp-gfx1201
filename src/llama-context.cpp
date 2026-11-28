@@ -6767,9 +6767,23 @@ llama_context * llama_init_from_model(
     // split/flash-attention one - assumes type_k == type_v, so a mixed configuration is rejected
     // rather than accepted as a slow-but-valid one.  Both types default to f16, so only an explicit
     // --cache-type-k (or --cache-type-v) can trigger this.
-    if (params.type_k != params.type_v) {
+    // Exception: a q8_0 K with a q4_0 / q5_0 / q5_1 V on a model whose attention heads are all 256 wide.  The HIP
+    // flash-attention kernels read that pair natively (ggml_cuda_fattn_kv_mixed_native and
+    // ggml_cuda_fattn_tile_kv_mixed_ok in ggml/src/ggml-cuda/fattn-rdna.cuh), so it is smaller and not staged.
+    // The tile kernel's mixed instances exist for head 256 only, so any other head size keeps the rule.
+    bool kv_mixed_native = params.type_k == GGML_TYPE_Q8_0 &&
+        (params.type_v == GGML_TYPE_Q4_0 || params.type_v == GGML_TYPE_Q5_0 || params.type_v == GGML_TYPE_Q5_1);
+    for (uint32_t il = 0; kv_mixed_native && il < model->hparams.n_layer_all; ++il) {
+        if (model->hparams.has_kv(il) &&
+                (model->hparams.n_embd_head_k(il) != 256 || model->hparams.n_embd_head_v(il) != 256)) {
+            kv_mixed_native = false;
+        }
+    }
+    if (params.type_k != params.type_v && !kv_mixed_native) {
         LLAMA_LOG_ERROR("%s: models require the same K and V cache types, got K=%s and V=%s; "
-                "set --cache-type-v to match --cache-type-k (both default to f16)\n",
+                "set --cache-type-v to match --cache-type-k (both default to f16); the one mixed form is "
+                "K=q8_0 with V=q4_0, q5_0 or q5_1 on a model whose attention heads are all 256 wide and that does not use "
+                "the sparse (QSA) attention\n",
                 __func__, ggml_type_name(params.type_k), ggml_type_name(params.type_v));
         return nullptr;
     }

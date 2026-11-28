@@ -21,6 +21,7 @@
 // Env: RS=0|from_w|<n>  pins llama_context_params.n_rs_seq (default 0 = plain decode)
 //      FA=0|1|auto     (default auto)
 //      KV=f16|bf16|q8_0|q4_0|... (default f16)
+//      KVV=q4_0|q5_0|q5_1 the V cache type when it differs from KV (the mixed pairs: KV=q8_0)
 // Exit: 0 all rows bit-identical across widths, 2 otherwise.
 
 #include "llama.h"
@@ -43,9 +44,9 @@ static uint64_t fnv1a(const void * p, size_t n) {
     return h;
 }
 
-static ggml_type kv_from_env() {
-    const char * s = getenv("KV");
-    if (!s) return GGML_TYPE_F16;
+static ggml_type kv_from_env(const char * name = "KV", ggml_type dflt = GGML_TYPE_F16) {
+    const char * s = getenv(name);
+    if (!s) return dflt;
     if (!strcmp(s, "f16"))   return GGML_TYPE_F16;
     if (!strcmp(s, "bf16"))  return GGML_TYPE_BF16;
     if (!strcmp(s, "q8_0"))  return GGML_TYPE_Q8_0;
@@ -54,7 +55,7 @@ static ggml_type kv_from_env() {
     if (!strcmp(s, "q5_0"))  return GGML_TYPE_Q5_0;
     if (!strcmp(s, "q5_1"))  return GGML_TYPE_Q5_1;
     if (!strcmp(s, "iq4_nl"))return GGML_TYPE_IQ4_NL;
-    fprintf(stderr, "unknown KV=%s\n", s);
+    fprintf(stderr, "unknown %s=%s\n", name, s);
     exit(1);
 }
 
@@ -178,7 +179,7 @@ int main(int argc, char ** argv) {
                                     : (fa && (!strcmp(fa, "1") || !strcmp(fa, "on")))  ? LLAMA_FLASH_ATTN_TYPE_ENABLED
                                     : LLAMA_FLASH_ATTN_TYPE_AUTO;
             }
-            cp.type_k = kv_type; cp.type_v = kv_type;
+            cp.type_k = kv_type; cp.type_v = kv_from_env("KVV", kv_type);
             llama_context * ctx = llama_init_from_model(model, cp);
             if (!ctx) { fprintf(stderr, "ctx init failed (arm=%s W=%d)\n", label, W); return 1; }
 

@@ -974,7 +974,7 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
             // into the neighbouring buffer).
             const ggml_type tile_type = ggml_cuda_fattn_tile_type(K, V, ggml_cuda_info().devices[device].cc);
             need_f16_K = K->type != tile_type;
-            need_f16_V = V->type != tile_type;
+            need_f16_V = V->type != ggml_cuda_fattn_tile_type_V(K, V, ggml_cuda_info().devices[device].cc);
         } break;
         case BEST_FATTN_KERNEL_MMA_F16: {
             // V4 / block 15: a q8_0 (dequantized) or bf16 (converted) K/V cache is read natively by
