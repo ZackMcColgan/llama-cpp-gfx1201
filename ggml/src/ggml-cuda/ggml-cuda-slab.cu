@@ -726,8 +726,8 @@ static size_t ggml_cuda_slab_min_arena_bytes() {
 // `GGML_CUDA_SLAB_HEADROOM_MIB` sets the value VERBATIM (no per-GPU addition), like every other explicit
 // override; the per-GPU scaling applies only to the default.  The value is the steady-state free VRAM kept
 // outside the slab after `ggml_cuda_slab_extend` reclaims the reserve.
-#define GGML_CUDA_SLAB_HEADROOM_MIB_DEFAULT 1408  // base; the default is 1408 + 128 x n_gpu
-#define GGML_CUDA_SLAB_HEADROOM_MIB_PER_GPU 128   // per device, so 1->1536, 2->1664, 3->1792 MiB
+#define GGML_CUDA_SLAB_HEADROOM_MIB_DEFAULT 768   // base; the default is 768 + 128 x n_gpu
+#define GGML_CUDA_SLAB_HEADROOM_MIB_PER_GPU 128   // per device, so 1->896, 2->1024, 3->1152 MiB
 
 static size_t g_slab_headroom_min_mib = 0;
 void ggml_cuda_slab_headroom_at_least_mib(size_t mib) {

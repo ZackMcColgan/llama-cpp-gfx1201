@@ -7354,6 +7354,73 @@ void alloc_all_locked() {
         }
     }
 
+    // Rank 5: heat-weighted per-layer slot counts when a prior is present (MOE_EXPERT_CACHE_HEAT_WEIGHT=0: off).
+    static const bool heat_weight_on = [] {
+        const char * e = getenv("MOE_EXPERT_CACHE_HEAT_WEIGHT");
+        return e == nullptr || atoi(e) != 0;
+    }();
+    if (heat_weight_on && g_heat_on) {
+        double layer_mass[512] = {};
+        int    layer_max_e[512] = {};
+        double total_mass = 0.0;
+        int64_t total_slots = 0;
+        int    n_active_layers = 0;
+        for (int l = 0; l < 512; l++) {
+            if (layer_slots[l] <= 0) {
+                continue;
+            }
+            bool pinned = false;
+            for (const table_t & t : g_tables) {
+                if (!t.allocated && t.layer == l) {
+                    if (table_pinned_head(t)) { pinned = true; break; }
+                    if (layer_max_e[l] == 0 || t.n_experts < layer_max_e[l]) {
+                        layer_max_e[l] = t.n_experts;
+                    }
+                    const auto & hv = heat_rank_vec(t);
+                    for (uint32_t v : hv) {
+                        layer_mass[l] += (double) v;
+                    }
+                }
+            }
+            if (pinned || layer_max_e[l] <= 0 || layer_slots[l] >= layer_max_e[l]) {
+                continue;
+            }
+            total_mass += layer_mass[l];
+            total_slots += layer_slots[l];
+            n_active_layers++;
+        }
+        if (n_active_layers > 1 && total_mass > 0.0 && total_slots > 0) {
+            const double mean_mass = total_mass / (double) n_active_layers;
+            int64_t assigned = 0;
+            for (int l = 0; l < 512; l++) {
+                if (layer_slots[l] <= 0 || layer_max_e[l] <= 0 || layer_slots[l] >= layer_max_e[l]) {
+                    continue;
+                }
+                const int base = layer_slots[l];
+                double w = 0.75 + 0.50 * (layer_mass[l] / mean_mass);
+                if (w < 0.50) w = 0.50;
+                if (w > 1.50) w = 1.50;
+                int nw = (int) ((double) base * w + 0.5);
+                if (nw < base / 2) nw = base / 2;
+                if (nw > layer_max_e[l]) nw = layer_max_e[l];
+                layer_slots[l] = nw;
+                assigned += nw;
+            }
+            // Clamp excess so total weighted slots never exceed the uniform budget.
+            while (assigned > total_slots) {
+                bool changed = false;
+                for (int l = 0; l < 512 && assigned > total_slots; l++) {
+                    if (layer_slots[l] > 1 && layer_max_e[l] > 0 && layer_slots[l] < layer_max_e[l]) {
+                        layer_slots[l]--;
+                        assigned--;
+                        changed = true;
+                    }
+                }
+                if (!changed) break;
+            }
+        }
+    }
+
     // r117 (TODO #93): prefer WHOLE-TABLE identity over a uniform shortfall.
     //
     // A table is on the identity fast path only at its FULL slot count (`t.slots == t.n_experts`): the

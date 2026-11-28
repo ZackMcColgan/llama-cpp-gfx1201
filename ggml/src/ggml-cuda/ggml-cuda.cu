@@ -12251,15 +12251,11 @@ static size_t slab_stage_region_bytes(size_t max_host_table) {
         // selector is off AND the gather owns the tier (`GGML_SCHED_STAGE_SELECT=0` + mode 1), which is the arm
         // the r362 measurements were taken on.
         const char * stage_env = getenv("GGML_SCHED_STAGE");
-        const char * select_env = getenv("GGML_SCHED_STAGE_SELECT");
         const bool staging_disabled = stage_env != nullptr && atoi(stage_env) == 0;
-        const bool selector_off = select_env != nullptr && select_env[0] != '\0' && atoi(select_env) == 0;
-        // `GGML_SCHED_DEVGATHER`: 0 = off (stage), 1 = pool-backed tables only (the default), 2 = force.  Both
-        // gather modes gather a pool-backed table, so the test is `!= 0` -- reading it as `== 1` carved a region
-        // for the force arm, which stages nothing, i.e. an A/B measuring the arena with the thing it removes.
+        const bool stage_forced     = stage_env != nullptr && atoi(stage_env) != 0;
         const char * dg = getenv("GGML_SCHED_DEVGATHER");
         const bool gathers_pool_tables = dg == nullptr || dg[0] == '\0' || atoi(dg) != 0;
-        if (staging_disabled || (selector_off && gathers_pool_tables)) {
+        if (staging_disabled || (!stage_forced && gathers_pool_tables)) {
             return 0;
         }
     }
