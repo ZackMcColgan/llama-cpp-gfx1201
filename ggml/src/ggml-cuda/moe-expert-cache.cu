@@ -4602,8 +4602,24 @@ static int bounce_acquire(table_t & t) {
     // path never exceeds ~5 entries, so a cap there is inert.  The fix for the memory is fewer, LARGER fills
     // (coalesce a run of consecutive missing experts into one pinned read), not a smaller ring -- see
     // wip/host-pool-speed README §16.
+    // Cap per-table bounce ring growth once WDDM aperture is tight or >= 2 entries exist,
+    // waiting on entry 0 to drain instead of failing or growing to 700+ MiB across 144 tables.
+    auto wait_reuse_zero = [&]() -> int {
+        if (t.bounce.empty()) {
+            return -1;
+        }
+        if (t.bounce[0].busy) {
+            (void) cudaEventSynchronize(t.bounce[0].ev);
+            (void) cudaGetLastError();
+            t.bounce[0].busy = false;
+        }
+        return 0;
+    };
     if (g_pinned_off) {
-        return -1;   // the pinned tier is latched off (see `g_pinned_off`): do not ask the driver again
+        return wait_reuse_zero();
+    }
+    if (t.bounce.size() >= 2) {
+        return wait_reuse_zero();
     }
     if (pinned_alloc_fault(/*grow*/ true)) {
         // Diagnostic (issue #278): the driver refuses this grow, which latches the pinned tier off for the
@@ -4616,7 +4632,7 @@ static int bounce_acquire(table_t & t) {
                       "is now OFF for the rest of this run; %.1f MiB of the pinned tier was allocated before "
                       "this refusal.\n", __func__, (double) t.host_bytes / (1024.0 * 1024.0), t.layer,
                       t.role.c_str(), (double) g_pinned_tier_bytes / (1024.0 * 1024.0));
-        return -1;
+        return wait_reuse_zero();
     }
     device_guard dg(t.device);
 #if defined(GGML_USE_HIP) && defined(_WIN32)
@@ -4635,7 +4651,7 @@ static int bounce_acquire(table_t & t) {
                               __func__, (double) t.host_bytes / (1024.0 * 1024.0), t.layer, t.role.c_str(),
                               (long long) min_free_mib, (long long) shm_resident_mib, (long long) shm_limit_mib);
             }
-            return -1;
+            return wait_reuse_zero();
         }
     }
 #endif
@@ -10548,89 +10564,132 @@ static cudaError_t stage_span_fill(table_t & t, host_pool_t * pool, const int32_
     }
     const cudaStream_t st    = (cudaStream_t) stream;
     const size_t       chunk = (size_t) g_pool_stage_span_n;
-    const int          SPAN_MIN = MOE_STAGE_SPAN_MIN < g_pool_stage_span_n ? MOE_STAGE_SPAN_MIN : g_pool_stage_span_n;
-    cudaError_t        err   = cudaSuccess;
+    const int          GAP_MAX = 2; // coalesce missing experts across small resident gaps
+    const size_t       align = t.src_align != 0 && (t.src_align & (t.src_align - 1)) == 0 ? t.src_align : 4096;
+
+    struct span_desc_t {
+        int    e;
+        int    run_end;
+        size_t len;
+        size_t aoff;
+        size_t skip;
+        size_t blen;
+    };
+    std::vector<span_desc_t> spans;
     int e = 0;
-    while (e < t.n_experts && err == cudaSuccess) {
+    while (e < t.n_experts) {
         if (map[e] != -1) {
             e++;
             continue;
         }
+        // Extend run_end across small gaps (<= GAP_MAX resident experts) up to chunk experts
+        // so fragmented missing experts are read in larger coalesced I/Os instead of 0.3 MiB reads.
         int run_end = e + 1;
-        while (run_end < t.n_experts && map[run_end] == -1) {
-            run_end++;
-        }
-        // A SHORT run is left to the per-expert path: below `SPAN_MIN` experts a span reads about as many
-        // bytes as the single expert it replaces and pays the ring bookkeeping on top.  Measured at -lme 36
-        // (the pool holds 393 of 512 experts, so the mean missing run is 1.2 experts): coalescing them all
-        // cost 12 % of prefill.  The pool size decides which arm a budget lands in, not this heuristic.
-        if (run_end - e < SPAN_MIN) {
-            e = run_end;
-            continue;
-        }
-        while (e < run_end && err == cudaSuccess) {
-            const size_t n     = std::min(chunk, (size_t) (run_end - e));
-            if (n < (size_t) SPAN_MIN) {
-                e += (int) n;   // the leftover tail of a run: the per-expert path reads it
+        while (run_end < t.n_experts && (size_t) (run_end - e) < chunk) {
+            if (map[run_end] == -1) {
+                run_end++;
                 continue;
             }
-            const size_t off   = t.src_offs + (size_t) e * t.host_bytes;
-            const size_t len   = n * t.expert_bytes;
-            // O_DIRECT needs an aligned offset, length AND buffer, so a direct chunk is read padded and the
-            // bytes start part-way into it.  A buffered `pread` needs none of that, and reading exactly
-            // `len` at `off` also keeps the last chunk of the last table from padding past EOF (a short read
-            // would decline the chunk that the per-expert path could serve).
-            const size_t align = t.src_align != 0 && (t.src_align & (t.src_align - 1)) == 0 ? t.src_align : 4096;
-            const size_t aoff  = g_pool_dio ? (off & ~(align - 1)) : off;
-            const size_t skip  = off - aoff;
-            const size_t blen  = g_pool_dio ? ((skip + len + align - 1) & ~(align - 1)) : len;
-            span_buf_t * sb    = span_buf_acquire(device, len, align);
+            int next_miss = run_end + 1;
+            while (next_miss < t.n_experts && next_miss - run_end < GAP_MAX && map[next_miss] != -1) {
+                next_miss++;
+            }
+            if (next_miss < t.n_experts && map[next_miss] == -1 && (size_t) (next_miss - e) < chunk) {
+                run_end = next_miss + 1;
+            } else {
+                break;
+            }
+        }
+        // Trim any trailing non-missing experts just in case
+        while (run_end > e && map[run_end - 1] != -1) {
+            run_end--;
+        }
+        const size_t n    = (size_t) (run_end - e);
+        const size_t off  = t.src_offs + (size_t) e * t.host_bytes;
+        const size_t len  = n * t.expert_bytes;
+        const size_t aoff = g_pool_dio ? (off & ~(align - 1)) : off;
+        const size_t skip = off - aoff;
+        const size_t blen = g_pool_dio ? ((skip + len + align - 1) & ~(align - 1)) : len;
+        spans.push_back({ e, run_end, len, aoff, skip, blen });
+        e = run_end;
+    }
+
+    cudaError_t err = cudaSuccess;
+    const size_t batch_cap = (size_t) std::max(1, std::min(pool_fill_qd(), SPAN_RING_MAX));
+    for (size_t si = 0; si < spans.size() && err == cudaSuccess; si += batch_cap) {
+        const size_t B = std::min(batch_cap, spans.size() - si);
+        std::vector<span_buf_t *>  sbs(B, nullptr);
+        std::vector<pool_read_job> jobs(B);
+        std::vector<int>           job_map(B, -1);
+        int njobs = 0;
+        for (size_t bi = 0; bi < B; bi++) {
+            const span_desc_t & sp = spans[si + bi];
+            span_buf_t * sb = span_buf_acquire(device, sp.len, align);
+            sbs[bi] = sb;
+            if (sb != nullptr && sp.blen <= sb->cap) {
+                job_map[bi] = njobs;
+                jobs[(size_t) njobs++] = { sp.aoff, sp.blen, sb->host, true };
+            }
+        }
+        if (njobs > 0) {
             const int64_t tr = ggml_time_us();
-            const pool_ssize_t got = (sb != nullptr && blen <= sb->cap)
-                                   ? pool_pread(t.src_fd, sb->host, blen, aoff)
-                                   : (pool_ssize_t) -1;
+            pool_run_reads(t.src_fd, g_pool_dio, align, jobs.data(), njobs);
             g_stage_span_read_us += ggml_time_us() - tr;
-            if (sb == nullptr || got != (pool_ssize_t) blen) {
+        }
+        for (size_t bi = 0; bi < B && err == cudaSuccess; bi++) {
+            const span_desc_t & sp = spans[si + bi];
+            span_buf_t * sb = sbs[bi];
+            const int ji = job_map[bi];
+            if (sb == nullptr || ji < 0 || !jobs[(size_t) ji].ok) {
                 g_stage_span_fallback++;   // this chunk takes the per-expert path
-                e += (int) n;
                 continue;
             }
-            const char * base = sb->host + skip;
-            for (size_t i = 0; i < n && err == cudaSuccess; i++) {
-                const int    ee = e + (int) i;
-                const char * s  = base + i * t.expert_bytes;
-                if (pool != nullptr && !pool->failed &&
-                    pool->expert_slot.find(ee) == pool->expert_slot.end()) {
-                    // TODO #281: a PREFILL fill is the coverage path -- it ignores the exchange headroom
-                    // (the decode-band reserve is what keeps a demote's landing zone).
-                    const int slot = pool_free_slot_locked(*pool, 0);
-                    if (slot >= 0 && pool_sink_active(pool)) {
-                        g_sink_prefill_fills++;
-                    }
-                    if (slot >= 0) {
-                        memcpy(pool->base + (size_t) slot * pool->host_bytes, s, t.expert_bytes);
-                        pool_slot_assign_locked(*pool, slot, ee);
-                    }
+            const size_t n    = (size_t) (sp.run_end - sp.e);
+            const char * base = sb->host + sp.skip;
+            size_t n_miss_in_span = 0;
+            for (size_t i = 0; i < n && err == cudaSuccess; ) {
+                const int ee = sp.e + (int) i;
+                if (map[ee] != -1) {
+                    i++;
+                    continue;
                 }
-                err = cudaMemcpyAsync(dst_base + (size_t) ee * t.expert_bytes, s, t.expert_bytes,
+                size_t j = i;
+                while (j < n && map[sp.e + (int) j] == -1) {
+                    const int ej = sp.e + (int) j;
+                    const char * s = base + j * t.expert_bytes;
+                    if (pool != nullptr && !pool->failed &&
+                        pool->expert_slot.find(ej) == pool->expert_slot.end()) {
+                        const int slot = pool_free_slot_locked(*pool, 0);
+                        if (slot >= 0 && pool_sink_active(pool)) {
+                            g_sink_prefill_fills++;
+                        }
+                        if (slot >= 0) {
+                            memcpy(pool->base + (size_t) slot * pool->host_bytes, s, t.expert_bytes);
+                            pool_slot_assign_locked(*pool, slot, ej);
+                        }
+                    }
+                    served[(size_t) ej] = 1;
+                    n_miss_in_span++;
+                    j++;
+                }
+                const size_t sub_n = j - i;
+                err = cudaMemcpyAsync(dst_base + (size_t) ee * t.expert_bytes,
+                                      base + i * t.expert_bytes,
+                                      sub_n * t.expert_bytes,
                                       cudaMemcpyHostToDevice, st);
-                if (err == cudaSuccess) {
-                    served[(size_t) ee] = 1;
-                }
+                i = j;
             }
             if (err == cudaSuccess) {
                 g_stage_span_reads++;
-                g_stage_span_bytes   += (int64_t) len;
-                g_stage_span_experts += (int64_t) n;
-                // Hold the buffer until its copies drain; the ring is two deep, so the read of the next
-                // chunk overlaps this one's H2Ds.
+                g_stage_span_bytes   += (int64_t) sp.len;
+                g_stage_span_experts += (int64_t) n_miss_in_span;
+                // Hold the buffer until its copies drain; the ring is deep enough for parallel reads + H2Ds.
                 if (cudaEventRecord(sb->ev, st) == cudaSuccess) {
                     sb->busy = true;
                 } else {
                     (void) cudaGetLastError();
                 }
             }
-            e += (int) n;
         }
     }
     return err;

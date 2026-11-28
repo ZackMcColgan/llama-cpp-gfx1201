@@ -3305,11 +3305,19 @@ static int64_t sched_stage_batch_tokens(const struct ggml_backend_sched_split * 
     if (split->graph.n_nodes == 0) {
         return 0;
     }
-    const struct ggml_tensor * node = split->graph.nodes[0];
-    if (node->op == GGML_OP_MUL_MAT_ID && node->src[2] != NULL) {
-        // MUL_MAT_ID: src[2] is the router's expert ids, ne[1] is the token count
-        return node->src[2]->ne[1];
+    int64_t max_mmid = 0;
+    for (int i = 0; i < split->graph.n_nodes; i++) {
+        const struct ggml_tensor * node = split->graph.nodes[i];
+        if (node->op == GGML_OP_MUL_MAT_ID && node->src[2] != NULL) {
+            if (node->src[2]->ne[1] > max_mmid) {
+                max_mmid = node->src[2]->ne[1];
+            }
+        }
     }
+    if (max_mmid > 0) {
+        return max_mmid;
+    }
+    const struct ggml_tensor * node = split->graph.nodes[0];
     if (node->src[1] != NULL) {
         return node->src[1]->ne[1];
     }
