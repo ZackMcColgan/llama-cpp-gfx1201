@@ -8,6 +8,160 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <mutex>
+
+// Verify-batch expert deduplication (Rank 4): groups (channel_dst, token_idx) entries that hit
+// the same expert so each distinct expert is loaded once across all T verify tokens.
+struct moe_verify_plan_buf_t {
+    int32_t * d_expert = nullptr; // [256]
+    int32_t * d_offset = nullptr; // [256]
+    int32_t * d_count  = nullptr; // [256]
+    int32_t * d_pairs  = nullptr; // [256]
+    int32_t * d_ngrp   = nullptr; // [1]
+    bool      failed   = false;
+};
+static moe_verify_plan_buf_t g_verify_plan[GGML_CUDA_MAX_DEVICES];
+static std::mutex            g_verify_plan_mu;
+
+static __global__ void moe_verify_dedup_plan_kernel(
+        const int32_t * __restrict__ ids,
+        uint32_t nchannels_dst, uint32_t ncols_dst, uint32_t ids_stride,
+        int32_t * __restrict__ grp_expert,
+        int32_t * __restrict__ grp_offset,
+        int32_t * __restrict__ grp_count,
+        int32_t * __restrict__ grp_pairs,
+        int32_t * __restrict__ out_ngrp) {
+    if (threadIdx.x != 0) {
+        return;
+    }
+    int32_t ngrp = 0;
+    const int32_t total = (int32_t) (nchannels_dst * ncols_dst);
+    int32_t tmp_exp[256];
+    int32_t tmp_cnt[256];
+    int32_t tmp_pair[256];
+    for (int32_t tok = 0; tok < (int32_t) ncols_dst; tok++) {
+        for (int32_t ch = 0; ch < (int32_t) nchannels_dst; ch++) {
+            const int32_t eid = ids[ch + tok * ids_stride];
+            int32_t g = -1;
+            for (int32_t k = 0; k < ngrp; k++) {
+                if (tmp_exp[k] == eid) {
+                    g = k;
+                    break;
+                }
+            }
+            if (g < 0) {
+                g = ngrp++;
+                tmp_exp[g] = eid;
+                tmp_cnt[g] = 0;
+            }
+            tmp_cnt[g]++;
+            tmp_pair[tok * (int32_t) nchannels_dst + ch] = g;
+        }
+    }
+    int32_t off = 0;
+    for (int32_t g = 0; g < ngrp; g++) {
+        grp_expert[g] = tmp_exp[g];
+        grp_offset[g] = off;
+        grp_count[g]  = 0;
+        off += tmp_cnt[g];
+    }
+    for (int32_t tok = 0; tok < (int32_t) ncols_dst; tok++) {
+        for (int32_t ch = 0; ch < (int32_t) nchannels_dst; ch++) {
+            const int32_t g = tmp_pair[tok * (int32_t) nchannels_dst + ch];
+            const int32_t pos = grp_offset[g] + grp_count[g]++;
+            grp_pairs[pos] = (ch << 8) | tok;
+        }
+    }
+    (void) total;
+    *out_ngrp = ngrp;
+}
+
+template <ggml_type type, int c_rows_per_block>
+__launch_bounds__(ggml_cuda_get_physical_warp_size(), 1)
+static __global__ void mul_mat_vec_q_moe_grouped(
+        const void * vx_ptr, const void * vy_ptr, float * dst_ptr,
+        const int32_t * __restrict__ grp_expert,
+        const int32_t * __restrict__ grp_offset,
+        const int32_t * __restrict__ grp_count,
+        const int32_t * __restrict__ grp_pairs,
+        const int32_t * __restrict__ d_ngrp,
+        const uint32_t ncols_x, const uint3 nchannels_y, const uint32_t nrows_x,
+        const uint32_t stride_row_x, const uint32_t stride_col_y, const uint32_t stride_col_dst,
+        const uint32_t stride_channel_x, const uint32_t stride_channel_y, const uint32_t stride_channel_dst,
+        const void * cold_base, const uint32_t n_res_cold,
+        const uint32_t cold_channel_stride, const uint32_t cold_row_stride) {
+    const int32_t g = (int32_t) blockIdx.y;
+    if (g >= *d_ngrp) {
+        return;
+    }
+    const int row0 = c_rows_per_block * (int) blockIdx.x;
+    if (row0 >= (int) nrows_x) {
+        return;
+    }
+    constexpr int qk = ggml_cuda_type_traits<type>::qk;
+    constexpr int qi = ggml_cuda_type_traits<type>::qi;
+    constexpr int vdr = get_vdr_mmvq(type, true);
+    constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+    constexpr vec_dot_q_cuda_t vec_dot_q_cuda = get_vec_dot_q_cuda(type, true);
+
+#if defined(GGML_CUDA_TQ_SHARED_LUT) && !defined(GGML_CUDA_TQ_F32_DOT)
+    if constexpr (ggml_cuda_type_is_tq(type)) {
+        tq_lut_i8_load_shared(threadIdx.x, warp_size);
+    }
+#endif
+
+    const int32_t raw_id = grp_expert[g];
+    const uint32_t channel_x_raw = (uint32_t) raw_id;
+    const bool cold = cold_base != nullptr && channel_x_raw >= n_res_cold;
+    const void * vx_use = cold ? cold_base : vx_ptr;
+    const uint32_t channel_x = cold ? (channel_x_raw - n_res_cold) : channel_x_raw;
+    const uint32_t stride_channel_x_use = cold ? cold_channel_stride : stride_channel_x;
+    const uint32_t stride_row_x_use     = (cold && cold_row_stride != 0) ? cold_row_stride : stride_row_x;
+    const int kbx_offset = (int) (channel_x * stride_channel_x_use + (uint32_t) row0 * stride_row_x_use);
+
+    const int blocks_per_row_x = (int) ncols_x / qk;
+    const int rows_left  = (int) nrows_x - row0;
+    const int rows_valid = rows_left < c_rows_per_block ? rows_left : c_rows_per_block;
+    const int n_items    = rows_valid * blocks_per_row_x;
+    const int n_groups   = warp_size / (qi / vdr);
+    const int kqs        = vdr * (threadIdx.x % (qi / vdr));
+
+    const int32_t off = grp_offset[g];
+    const int32_t cnt = grp_count[g];
+
+    for (int32_t p0 = 0; p0 < cnt; p0 += 4) {
+        const int32_t p_end = (p0 + 4 < cnt) ? (p0 + 4) : cnt;
+        const int32_t np = p_end - p0;
+        const block_q8_1 * ys[4] = {};
+        uint32_t chs[4] = {};
+        uint32_t toks[4] = {};
+        for (int32_t k = 0; k < np; k++) {
+            const int32_t packed = grp_pairs[off + p0 + k];
+            chs[k]  = (uint32_t) (packed >> 8);
+            toks[k] = (uint32_t) (packed & 0xff);
+            const uint32_t channel_y = fastmodulo(chs[k], nchannels_y);
+            ys[k] = ((const block_q8_1 *) vy_ptr) + channel_y * stride_channel_y + toks[k] * stride_col_y;
+        }
+        float tmp[4][c_rows_per_block] = {};
+        for (int it = threadIdx.x / (qi / vdr); it < n_items; it += n_groups) {
+            const int i   = it / blocks_per_row_x;
+            const int kbx = it % blocks_per_row_x;
+            const int kby = kbx * (qk / QK8_1);
+            const int row_kbx = kbx_offset + i * (int) stride_row_x_use + kbx;
+            for (int32_t k = 0; k < np; k++) {
+                tmp[k][i] += vec_dot_q_cuda(vx_use, &ys[k][kby], row_kbx, kqs);
+            }
+        }
+        for (int32_t k = 0; k < np; k++) {
+            for (int i = 0; i < c_rows_per_block; ++i) {
+                tmp[k][i] = warp_reduce_sum<warp_size>(tmp[k][i]);
+            }
+            if (threadIdx.x < (uint32_t) c_rows_per_block && (c_rows_per_block == 1 || (uint32_t) (row0 + threadIdx.x) < nrows_x)) {
+                dst_ptr[chs[k] * stride_channel_dst + toks[k] * stride_col_dst + row0 + threadIdx.x] = tmp[k][threadIdx.x];
+            }
+        }
+    }
+}
 
 // Dedicated MoE multi-token kernel.
 // Grid: (ceil(nrows_x / c_rows_per_block), nchannels_dst)
@@ -454,12 +608,19 @@ void mul_mat_vec_q_moe_launch(
     // to stream: 8 rows per block measured q2_0 43.0 -> 29.8 us per 4-token verify call (gfx1201, 16/32 rows were
     // slower again: one full-warp reduction per row), same greedy output.  GGML_CUDA_MOE_RPB_SHORT=0 restores the
     // ceil(8 / K-blocks) rule; 2/4/8 force a value.
-    if (blocks_per_row_x > 0 && blocks_per_row_x < 8) {
+    if (ncols_x < 1024) {
         static const int rpb_env = [] { const char * e = getenv("GGML_CUDA_MOE_RPB_SHORT"); return e ? atoi(e) : -1; }();
-        if (rpb_env == 2 || rpb_env == 4 || rpb_env == 8) {
+        if (rpb_env == 2 || rpb_env == 4 || rpb_env == 8 || rpb_env == 16) {
             rpb = rpb_env;
         } else if (rpb_env != 0 && GGML_CUDA_CC_IS_RDNA4(ggml_cuda_info().devices[ggml_cuda_get_device()].cc)) {
-            rpb = 8;
+            rpb = 16;
+        }
+    } else if constexpr (ggml_cuda_type_is_tq(type)) {
+        static const int rpb_tq_env = [] { const char * e = getenv("GGML_CUDA_MOE_RPB_TQ"); return e ? atoi(e) : -1; }();
+        if (rpb_tq_env == 2 || rpb_tq_env == 4 || rpb_tq_env == 8) {
+            rpb = rpb_tq_env;
+        } else if (rpb_tq_env != 0 && GGML_CUDA_CC_IS_RDNA4(ggml_cuda_info().devices[ggml_cuda_get_device()].cc)) {
+            rpb = 4;
         }
     }
     // RDNA3_0, K of 8+ blocks: 4 rows per block while that still leaves >= 32 blocks per multiprocessor (HIP counts WGPs, 48 on a
@@ -543,10 +704,70 @@ void mul_mat_vec_q_moe_launch(
             }
         }
     };
+    // Verify-batch expert deduplication (T = 2..8, unfused, non-staged): reads each distinct expert once
+    static const bool verify_grouped_on = [] {
+        const char * e = getenv("GGML_CUDA_MOE_VERIFY_GROUPED");
+        return e == nullptr || atoi(e) != 0;
+    }();
+    if (verify_grouped_on && !has_fusion && !use_stage && ncols_dst > 1 && ncols_dst <= 8 &&
+            nchannels_dst * ncols_dst <= 256 && dev >= 0 && dev < GGML_CUDA_MAX_DEVICES) {
+#if defined(GGML_USE_HIP)
+        hipStreamCaptureStatus cap = hipStreamCaptureStatusNone;
+        const bool capturing = (hipStreamIsCapturing(stream, &cap) == hipSuccess && cap != hipStreamCaptureStatusNone);
+#else
+        cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+        const bool capturing = (cudaStreamIsCapturing(stream, &cap) == cudaSuccess && cap != cudaStreamCaptureStatusNone);
+#endif
+        moe_verify_plan_buf_t * pb = nullptr;
+        {
+            std::lock_guard<std::mutex> lk(g_verify_plan_mu);
+            moe_verify_plan_buf_t & b = g_verify_plan[dev];
+            if (!b.failed && b.d_expert == nullptr && !capturing) {
+                if (cudaMalloc((void **) &b.d_expert, 256 * sizeof(int32_t)) != cudaSuccess ||
+                    cudaMalloc((void **) &b.d_offset, 256 * sizeof(int32_t)) != cudaSuccess ||
+                    cudaMalloc((void **) &b.d_count,  256 * sizeof(int32_t)) != cudaSuccess ||
+                    cudaMalloc((void **) &b.d_pairs,  256 * sizeof(int32_t)) != cudaSuccess ||
+                    cudaMalloc((void **) &b.d_ngrp,   sizeof(int32_t))       != cudaSuccess) {
+                    (void) cudaGetLastError();
+                    b.failed = true;
+                }
+            }
+            if (!b.failed && b.d_expert != nullptr) {
+                pb = &b;
+            }
+        }
+        if (pb != nullptr) {
+            moe_verify_dedup_plan_kernel<<<1, 32, 0, stream>>>(
+                ids, (uint32_t) nchannels_dst, ncols_dst, ids_stride,
+                pb->d_expert, pb->d_offset, pb->d_count, pb->d_pairs, pb->d_ngrp);
+            const dim3 g_nums(nblocks_rows, (uint32_t) nchannels_dst * ncols_dst);
+            const dim3 g_dims(warp_size, 1);
+            const ggml_cuda_kernel_launch_params g_params(g_nums, g_dims, 0, stream);
+            const auto launch_grp = [&](auto rpb_c) {
+                constexpr int RPB = decltype(rpb_c)::value;
+                ggml_cuda_kernel_launch(mul_mat_vec_q_moe_grouped<type, RPB>, g_params,
+                    vx, vy, dst, pb->d_expert, pb->d_offset, pb->d_count, pb->d_pairs, pb->d_ngrp,
+                    ncols_x, nchannels_y, nrows_x,
+                    stride_row_x, stride_col_y, stride_col_dst,
+                    stride_channel_x, stride_channel_y, stride_channel_dst,
+                    cold_base, (uint32_t) n_res_cold, cold_channel_stride, cold_row_stride);
+            };
+            switch (rpb) {
+                case 2:  launch_grp(std::integral_constant<int, 2>{});  break;
+                case 4:  launch_grp(std::integral_constant<int, 4>{});  break;
+                case 8:  launch_grp(std::integral_constant<int, 8>{});  break;
+                case 16: launch_grp(std::integral_constant<int, 16>{}); break;
+                default: launch_grp(std::integral_constant<int, 2>{});  break;
+            }
+            return;
+        }
+    }
+
     switch (rpb) {
         case 2:  launch_rpb(std::integral_constant<int, 2>{});  break;
         case 4:  launch_rpb(std::integral_constant<int, 4>{});  break;
         case 8:  launch_rpb(std::integral_constant<int, 8>{});  break;
+        case 16: launch_rpb(std::integral_constant<int, 16>{}); break;
         default: launch_rpb(std::integral_constant<int, 2>{});  break;
     }
 }

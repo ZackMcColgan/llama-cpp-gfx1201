@@ -1752,6 +1752,10 @@ void llama_context::sched_reserve() {
         res->reset();
     }
 
+    graph_slot_select(0);
+    graph_slots.clear();
+    graph_slot_max_nodes = max_nodes;
+
     sched_new({
         /*.max_nodes  =*/ max_nodes,
         /*.parallel   =*/ cparams.pipeline_parallel,
@@ -2069,6 +2073,7 @@ bool llama_context::memory_update(bool optimize) {
         }
         gf_res_prev_active = nullptr;
         gf_res_prev_active_alt = nullptr;
+        graph_slots_invalidate();
 
         if (!mctx->apply()) {
             LLAMA_LOG_ERROR("%s: failed to apply memory update\n", __func__);
@@ -3170,6 +3175,16 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     const bool alt = sched_alt_for(ubatch);
     sched_alt_select(alt);
 
+    if (graph_slots_enabled < 0) {
+        const char * e = getenv("LLAMA_GRAPH_SLOTS");
+        graph_slots_enabled = (e != nullptr ? atoi(e) != 0 : model.moe_host_expert_bytes.empty()) &&
+                !cparams.pipeline_parallel && !graph_reuse_disable ? 1 : 0;
+    }
+    if (graph_slots_enabled == 1 && !sched_alt_in_use) {
+        const int key = ubatch.n_tokens <= 8 ? 1 + (int) ubatch.n_tokens * 16 + std::min<int>(n_outputs, 15) + 1024 * (int) gtype : 0;
+        graph_slot_select(key);
+    }
+
     auto * res = get_gf_res_prev(alt);
     auto * gf  = res->get_gf();
 
@@ -3211,17 +3226,21 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         // slab's pinned narrow-2 region (the reserve-time toggle in `graph_reserve` does not cover the
         // first `alloc_graph`).
         const bool is_draft = cparams.ctx_other != nullptr;
-        if (is_draft) {
+        if (is_draft || graph_slot_cur != 0) {
             for (const auto & d : model.devices) {
-                ggml_backend_dev_slab_compute_narrow2(d.dev, true);
+                if (is_draft) {
+                    ggml_backend_dev_slab_compute_narrow2(d.dev, true);
+                }
                 // the second scheduler's small buffer is never served by the slab (narrow-2 holds one view)
-                ggml_backend_dev_slab_compute_plain(d.dev, sched_alt_in_use);
+                ggml_backend_dev_slab_compute_plain(d.dev, sched_alt_in_use || graph_slot_cur != 0);
             }
         }
         const bool alloc_ok = ggml_backend_sched_alloc_graph(sched.get(), gf);
-        if (is_draft) {
+        if (is_draft || graph_slot_cur != 0) {
             for (const auto & d : model.devices) {
-                ggml_backend_dev_slab_compute_narrow2(d.dev, false);
+                if (is_draft) {
+                    ggml_backend_dev_slab_compute_narrow2(d.dev, false);
+                }
                 ggml_backend_dev_slab_compute_plain(d.dev, false);
             }
         }
@@ -4489,6 +4508,47 @@ llm_graph_result * llama_context::get_gf_res_prev(bool alt) {
     return res.get();
 }
 
+void llama_context::graph_slot_select(int key) {
+    if (key == graph_slot_cur) {
+        return;
+    }
+    if (sched) {
+        ggml_backend_sched_synchronize(sched.get());
+    }
+    auto & park = graph_slots[graph_slot_cur];
+    park.sched  = std::move(sched);
+    park.res    = std::move(gf_res_prev);
+    park.active = gf_res_prev_active;
+
+    auto it = graph_slots.find(key);
+    if (it != graph_slots.end() && it->second.sched) {
+        sched              = std::move(it->second.sched);
+        gf_res_prev        = std::move(it->second.res);
+        gf_res_prev_active = it->second.active;
+    } else {
+        sched.reset(ggml_backend_sched_new(backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(),
+                graph_slot_max_nodes, false, cparams.op_offload));
+        ggml_backend_sched_set_copy_callback(sched.get(), sched_copy_experts, this);
+        ggml_backend_sched_set_realloc_callback(sched.get(), sched_graph_realloc, this);
+        for (auto & res : gf_res_prev) {
+            res.reset();
+        }
+        gf_res_prev_active = nullptr;
+    }
+    graph_slot_cur = key;
+}
+
+void llama_context::graph_slots_invalidate() {
+    for (auto & [key, slot] : graph_slots) {
+        for (auto & res : slot.res) {
+            if (res) {
+                res->reset();
+            }
+        }
+        slot.active = nullptr;
+    }
+}
+
 // pack sampler outputs into as few sequences as possible before using sequences without samplers
 static void ubatch_prepare_reserve(
               llama_ubatch                            & ubatch,
@@ -4564,6 +4624,10 @@ ggml_cgraph * llama_context::graph_reserve(
         n_tokens = ((n_tokens + (n_seqs - 1)) / n_seqs) * n_seqs; // round to next multiple of n_seqs
         LLAMA_LOG_DEBUG("%s: making n_tokens a multiple of n_seqs - n_tokens = %u, n_seqs = %u, n_outputs = %u\n", __func__, n_tokens, n_seqs, n_outputs_l);
     }
+
+    // reservations size the main scheduler's buffers
+    graph_slot_select(0);
+    graph_slots_invalidate();
 
     ggml_backend_sched_reset(sched.get());
 
