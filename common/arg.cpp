@@ -3051,6 +3051,61 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_MOE_CACHE_CPU_SHARE"));
     add_opt(common_arg(
+        {"--adapt-async"}, "0|1",
+        "enable out-of-band async MoE expert cache adaptation (default: 1)",
+        [](common_params &, const std::string & value) {
+#if defined(_WIN32)
+            _putenv_s("MOE_ADAPT_ASYNC", value.c_str());
+#else
+            setenv("MOE_ADAPT_ASYNC", value.c_str(), 1);
+#endif
+        }
+    ));
+    add_opt(common_arg(
+        {"--adapt-decay"}, "F",
+        "EMA usage decay factor per adaptation step (default: 0.97)",
+        [](common_params &, const std::string & value) {
+#if defined(_WIN32)
+            _putenv_s("MOE_ADAPT_DECAY", value.c_str());
+#else
+            setenv("MOE_ADAPT_DECAY", value.c_str(), 1);
+#endif
+        }
+    ));
+    add_opt(common_arg(
+        {"--adapt-swaps"}, "N",
+        "maximum async MoE cache swaps per table round (default: 160)",
+        [](common_params &, const std::string & value) {
+#if defined(_WIN32)
+            _putenv_s("MOE_ADAPT_SWAPS", value.c_str());
+#else
+            setenv("MOE_ADAPT_SWAPS", value.c_str(), 1);
+#endif
+        }
+    ));
+    add_opt(common_arg(
+        {"--adapt-every"}, "N",
+        "run async MoE cache EMA decay every N decode steps (default: 1)",
+        [](common_params &, const std::string & value) {
+#if defined(_WIN32)
+            _putenv_s("MOE_ADAPT_EVERY", value.c_str());
+#else
+            setenv("MOE_ADAPT_EVERY", value.c_str(), 1);
+#endif
+        }
+    ));
+    add_opt(common_arg(
+        {"--expert-profile"}, "PATH",
+        "path to an expert profile file (STRP v1) to seed the MoE cache",
+        [](common_params &, const std::string & value) {
+#if defined(_WIN32)
+            _putenv_s("MOE_EXPERT_PROFILE", value.c_str());
+#else
+            setenv("MOE_EXPERT_PROFILE", value.c_str(), 1);
+#endif
+        }
+    ));
+    add_opt(common_arg(
         {"-ncffn", "--n-cpu-ffn"}, "N",
         "keep the dense FFN weights of the first N layers in the CPU\n"
         "(dense models; for MoE expert weights use --n-cpu-moe)",

@@ -32,6 +32,9 @@
 #endif
 #include <windows.h>   // the pool's disk tier: CreateFileA/ReadFile(OVERLAPPED)/FILE_FLAG_NO_BUFFERING
 #include <malloc.h>    // _aligned_malloc/_aligned_free (the aligned bounce the unbuffered reads need)
+#include <io.h>
+#include <process.h>
+#include <direct.h>
 #endif
 #include <set>
 #include <condition_variable>
@@ -245,6 +248,21 @@ struct table_t {
     bool        dr_pool_ok  = false;
     const void * dr_last_ids    = nullptr;   // routing buffer and stream of the last take-over: a sibling joins a launch
     void *       dr_last_stream = nullptr;   // only when both match, so a launch never touches another context's table
+
+    // Out-of-band async cache adaptation (EMA usage + background copy on adapt_stream)
+    struct adapt_swap_t {
+        int32_t slot;
+        int32_t cand;
+        int32_t victim;
+    };
+    std::vector<float>        ema_usage;
+    int64_t                   ema_steps       = 0;
+    std::vector<adapt_swap_t> adapt_pending;
+    std::vector<uint8_t>      adapt_slot_busy;
+    cudaEvent_t               adapt_ev        = nullptr;
+    cudaEvent_t               compute_ev      = nullptr;
+    bool                      adapt_in_flight = false;
+    bool                      adapt_queued    = false;
 
     // Prefill residency snapshot (PRS): a small device copy of
     // `expert_slot` (-1 = not resident) consumed ONLY by the prefill staging kernel.  It is rebuilt from
@@ -1345,9 +1363,15 @@ static void devremap_free_locked(table_t & t) {
     if (t.dr_lag_host != nullptr) { (void) cudaFreeHost(t.dr_lag_host); }
     if (t.dr_map_ev   != nullptr) { (void) cudaEventDestroy(t.dr_map_ev); }
     if (t.dr_lag_ev   != nullptr) { (void) cudaEventDestroy(t.dr_lag_ev); }
+    if (t.adapt_ev    != nullptr) { (void) cudaEventDestroy(t.adapt_ev); }
+    if (t.compute_ev  != nullptr) { (void) cudaEventDestroy(t.compute_ev); }
     (void) cudaGetLastError();
     t.dr_map_dev = t.dr_lag_dev = t.dr_map_host = t.dr_lag_host = nullptr;
-    t.dr_map_ev = t.dr_lag_ev = nullptr;
+    t.dr_map_ev = t.dr_lag_ev = t.adapt_ev = t.compute_ev = nullptr;
+    t.adapt_pending.clear();
+    t.adapt_slot_busy.clear();
+    t.adapt_in_flight = false;
+    t.adapt_queued    = false;
     ggml_cuda_graph_mem_freed(t.dr_device);   // the map / lag buffers are kernel arguments of captured graphs
     t.dr_cap = 0; t.dr_device = -1; t.dr_lag_n = 0; t.dr_map_ok = false;
 }
@@ -5808,7 +5832,6 @@ void apply_heat_seed_locked(table_t & t) {
 // wip/moe-heatmap-persistence: the on-disk heat map (sidecar next to the model, geometry-keyed).
 // Fixed-size records; a corrupt/truncated/mismatched file is ignored (a cold start), never fatal.
 // ---------------------------------------------------------------------------------------------
-#if !defined(_WIN32)
 struct mht1_hdr_t {
     char     magic[4];
     uint32_t version;
@@ -5824,7 +5847,54 @@ struct mht1_rec_t {
     uint32_t n_experts;
     uint64_t host_bytes;
 };
-#endif
+
+// Optional STRP v1 expert profile scores: layer -> per-expert rank score (higher = hotter).
+static std::vector<std::vector<uint32_t>> g_strp_scores;
+static bool                               g_strp_loaded = false;
+
+static void strp_profile_load_locked(const char * path) {
+    if (path == nullptr || path[0] == '\0' || g_strp_loaded) {
+        return;
+    }
+    g_strp_loaded = true;
+    FILE * f = fopen(path, "rb");
+    if (f == nullptr) {
+        GGML_LOG_WARN("%s: cannot open expert profile %s\n", __func__, path);
+        return;
+    }
+    char magic[4] = {};
+    uint32_t hdr[5] = {};
+    if (fread(magic, 1, 4, f) != 4 || fread(hdr, 4, 5, f) != 5 || memcmp(magic, "STRP", 4) != 0) {
+        fclose(f);
+        GGML_LOG_WARN("%s: invalid STRP header in %s\n", __func__, path);
+        return;
+    }
+    const uint32_t nl = hdr[1], ne = hdr[2], n_ranked = hdr[4];
+    if (nl == 0 || nl > 4096 || ne == 0 || ne > (1u << 20) || n_ranked > nl * ne) {
+        fclose(f);
+        GGML_LOG_WARN("%s: out-of-range STRP geometry (%ux%u, ranked=%u) in %s\n", __func__, nl, ne, n_ranked, path);
+        return;
+    }
+    std::vector<uint16_t> raw((size_t) n_ranked * 2);
+    if (n_ranked > 0 && fread(raw.data(), 2, (size_t) n_ranked * 2, f) != (size_t) n_ranked * 2) {
+        fclose(f);
+        GGML_LOG_WARN("%s: truncated STRP payload in %s\n", __func__, path);
+        return;
+    }
+    fclose(f);
+    g_strp_scores.assign(nl, std::vector<uint32_t>(ne, 0));
+    for (uint32_t i = 0; i < n_ranked; i++) {
+        const uint32_t l = raw[(size_t) i * 2];
+        const uint32_t e = raw[(size_t) i * 2 + 1];
+        if (l < nl && e < ne) {
+            const uint32_t score = (n_ranked - i) + 1u;
+            if (score > g_strp_scores[l][e]) {
+                g_strp_scores[l][e] = score;
+            }
+        }
+    }
+    GGML_LOG_INFO("%s: loaded STRP profile %s (%ux%u, %u ranked)\n", __func__, path, nl, ne, n_ranked);
+}
 
 // The part of a table's `heat` NOT yet folded into `g_heat_loaded`.  `heat_merged` starts as the loaded
 // prior (empty for a cold table), so the delta is exactly this session's routing since the last merge.
@@ -5898,14 +5968,17 @@ static void heat_merge_into_loaded_locked() {
 // Atomic staged write: `<path>.tmp.<pid>` -> fsync -> rename over `<path>`.  Fail-soft; after
 // `g_heat_max_fails` consecutive failures persistence is off for the session.  Caller holds `g_mutex`.
 static void heat_map_save_locked() {
-#if !defined(_WIN32)
     if (!g_heat_on || g_heat_dead || !g_heat_path_set || g_heat_path.empty()) {
         return;
     }
     // A frozen heat map is loaded and used to seed, but never overwritten.  The file is re-checked here
     // too, so making it read-only while a server is running freezes it at the next flush boundary.
-    if (g_heat_frozen || !g_heat_write_ok ||
-        (access(g_heat_path.c_str(), F_OK) == 0 && access(g_heat_path.c_str(), W_OK) != 0)) {
+#if defined(_WIN32)
+    const bool ro_now = _access(g_heat_path.c_str(), 0) == 0 && _access(g_heat_path.c_str(), 2) != 0;
+#else
+    const bool ro_now = access(g_heat_path.c_str(), F_OK) == 0 && access(g_heat_path.c_str(), W_OK) != 0;
+#endif
+    if (g_heat_frozen || !g_heat_write_ok || ro_now) {
         g_heat_frozen = true;
         static bool warned = false;
         if (!warned) {
@@ -5953,6 +6026,31 @@ static void heat_map_save_locked() {
             buf.insert(buf.end(), (size_t) n_exp * sizeof(uint32_t), 0);
         }
     }
+#if defined(_WIN32)
+    const std::string tmp = g_heat_path + ".tmp." + std::to_string((long) _getpid());
+    bool ok = true;
+    FILE * f = fopen(tmp.c_str(), "wb");
+    if (f == nullptr) {
+        ok = false;
+    } else {
+        if (!buf.empty() && fwrite(buf.data(), 1, buf.size(), f) != buf.size()) {
+            ok = false;
+        }
+        if (ok && fflush(f) != 0) {
+            ok = false;
+        }
+        if (ok) {
+            (void) _commit(_fileno(f));
+        }
+        if (fclose(f) != 0) {
+            ok = false;
+        }
+    }
+    if (ok) {
+        ok = MoveFileExA(tmp.c_str(), g_heat_path.c_str(), MOVEFILE_REPLACE_EXISTING) != 0;
+        if (!ok) { (void) _unlink(tmp.c_str()); }
+    }
+#else
     const std::string tmp = g_heat_path + ".tmp." + std::to_string((long) getpid());
     bool ok = true;
     int  fd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
@@ -5972,6 +6070,7 @@ static void heat_map_save_locked() {
         ok = rename(tmp.c_str(), g_heat_path.c_str()) == 0;
         if (!ok) { (void) unlink(tmp.c_str()); }
     }
+#endif
     if (ok) {
         g_heat_fails = 0;
         g_heat_last_save = std::chrono::steady_clock::now();
@@ -5986,11 +6085,9 @@ static void heat_map_save_locked() {
                           __func__, g_heat_fails);
         }
     }
-#endif
 }
 
 static void heat_map_load_locked(const std::string & path) {
-#if !defined(_WIN32)
     FILE * f = fopen(path.c_str(), "rb");
     if (f == nullptr) {
         return;   // cold start
@@ -6063,9 +6160,6 @@ static void heat_map_load_locked(const std::string & path) {
         }
     }
     GGML_LOG_INFO("%s: loaded %zu heat entries from %s\n", __func__, n, path.c_str());
-#else
-    GGML_UNUSED(path);
-#endif
 }
 
 // V2.0 block 09: the shard-independent sidecar stem.  A sharded GGUF is handed to the loader as
@@ -6149,14 +6243,56 @@ static void heat_map_open_locked(const char * model_path) {
     g_heat_path_set  = true;
     g_heat_last_save = std::chrono::steady_clock::now();
     const std::string mp(model_path);
-    const size_t slash = mp.find_last_of('/');
+    const size_t slash = mp.find_last_of("/\\");
     const std::string stem = slash == std::string::npos ? mp : mp.substr(slash + 1);
     const std::string base_name = heat_map_base_name(stem);
     const std::string dir  = slash == std::string::npos ? std::string() : mp.substr(0, slash + 1);
     const std::string primary = dir + base_name + ".moe-heatmap";
     heat_map_warn_retired_locked(dir, base_name);
     const char * env_dir = getenv("MOE_EXPERT_HEATMAP_DIR");
-#if !defined(_WIN32)
+#if defined(_WIN32)
+    const bool primary_readable = _access(primary.c_str(), 4) == 0;
+    const bool dir_writable = [&] {
+        std::string probe = primary + ".probe";
+        FILE * fp = fopen(probe.c_str(), "wb");
+        if (fp != nullptr) { fclose(fp); (void) _unlink(probe.c_str()); return true; }
+        return false;
+    }();
+    if (env_dir != nullptr && env_dir[0] != '\0') {
+        g_heat_path     = std::string(env_dir) + "\\" + base_name + ".moe-heatmap";
+        g_heat_write_ok = _access(env_dir, 2) == 0;
+    } else if (g_heat_frozen) {
+        g_heat_path     = primary;
+        g_heat_write_ok = false;
+    } else if (primary_readable && _access(primary.c_str(), 2) != 0) {
+        g_heat_path     = primary;
+        g_heat_write_ok = false;
+        g_heat_frozen   = true;
+        GGML_LOG_INFO("%s: heat map %s is read-only; loading and seeding from it, not updating it\n",
+                      __func__, g_heat_path.c_str());
+    } else if (dir_writable) {
+        g_heat_path     = primary;
+        g_heat_write_ok = true;
+    } else {
+        const char * local = getenv("LOCALAPPDATA");
+        const char * tmpd  = getenv("TEMP");
+        std::string base = (local != nullptr && local[0] != '\0') ? std::string(local)
+                         : (tmpd  != nullptr && tmpd[0]  != '\0') ? std::string(tmpd)
+                         : std::string(".");
+        base += "\\llama-moe-heatmap";
+        (void) _mkdir(base.c_str());
+        g_heat_path     = base + "\\" + base_name + ".moe-heatmap";
+        g_heat_write_ok = _access(base.c_str(), 2) == 0;
+        if (!g_heat_write_ok) {
+            g_heat_frozen = true;
+        }
+        GGML_LOG_INFO("%s: model directory is not writable and has no sidecar; heat map at %s%s\n",
+                      __func__, g_heat_path.c_str(), g_heat_write_ok ? "" : " (frozen)");
+    }
+    if (g_heat_frozen) {
+        g_heat_write_ok = false;
+    }
+#else
     // Is there a readable sidecar next to the model?  If so it is AUTHORITATIVE: a read-only one is
     // loaded and FROZEN rather than silently relocated (relocating would ignore the curated map and
     // keep learning in a cache directory, so "chmod the sidecar" and "read-only the model directory"
@@ -6206,31 +6342,35 @@ static void heat_map_open_locked(const char * model_path) {
     if (g_heat_frozen) {
         g_heat_write_ok = false;
     }
-#else
-    g_heat_path = primary;
-    g_heat_write_ok = false;
-    GGML_UNUSED(env_dir);
 #endif
     heat_map_load_locked(g_heat_path);
+    const char * prof = getenv("MOE_EXPERT_PROFILE");
+    if (prof != nullptr && prof[0] != '\0') {
+        strp_profile_load_locked(prof);
+    }
 }
 
 // Apply a loaded entry to a freshly registered table.  Caller holds `g_mutex`.
 static void heat_apply_loaded_locked(table_t & t) {
-    if (!g_heat_on || g_heat_loaded.empty() || t.n_experts <= 0) {
+    if (!g_heat_on || t.n_experts <= 0) {
         return;
     }
     const auto it = g_heat_loaded.find(std::make_tuple(t.layer, t.role, t.n_experts, t.host_bytes));
-    if (it == g_heat_loaded.end()) {
+    if (it != g_heat_loaded.end() && (int) it->second.all.size() == t.n_experts) {
+        t.heat             = it->second.all;
+        t.heat_dec         = (int) it->second.dec.size() == t.n_experts ? it->second.dec
+                                                                       : it->second.all;
+        t.heat_merged      = t.heat;       // the prior is already IN g_heat_loaded: only this session's routing is new
+        t.heat_dec_merged  = t.heat_dec;
         return;
     }
-    if ((int) it->second.all.size() != t.n_experts) {
-        return;
+    if (t.layer >= 0 && t.layer < (int) g_strp_scores.size() &&
+        (int) g_strp_scores[(size_t) t.layer].size() == t.n_experts) {
+        t.heat     = g_strp_scores[(size_t) t.layer];
+        t.heat_dec = t.heat;
+        t.heat_merged.assign((size_t) t.n_experts, 0);
+        t.heat_dec_merged.assign((size_t) t.n_experts, 0);
     }
-    t.heat             = it->second.all;
-    t.heat_dec         = (int) it->second.dec.size() == t.n_experts ? it->second.dec
-                                                                   : it->second.all;
-    t.heat_merged      = t.heat;       // the prior is already IN g_heat_loaded: only this session's routing is new
-    t.heat_dec_merged  = t.heat_dec;
 }
 
 // Coalesced copy of `n` bytes with `nt` threads.  dst/src are assumed 8-byte aligned for the bulk
@@ -8127,6 +8267,12 @@ static void moe_cache_sync_devices_locked() {
         device_guard dg(d);
         (void) cudaDeviceSynchronize();
     }
+    for (table_t & t : g_tables) {
+        t.adapt_pending.clear();
+        std::fill(t.adapt_slot_busy.begin(), t.adapt_slot_busy.end(), 0);
+        t.adapt_in_flight = false;
+        t.adapt_queued    = false;
+    }
     (void) cudaGetLastError();   // fail soft: a bad sync must not abort a run
 }
 
@@ -8437,7 +8583,12 @@ static void report_snapshot_locked() {
     }
 }
 
+static void adapt_stop_worker();
+
 void moe_cache_forget_all(int device) {
+    if (device < 0) {
+        adapt_stop_worker();
+    }
     std::lock_guard<std::mutex> lock(g_mutex);
     if (g_tables.empty()) {
         return;
@@ -12969,6 +13120,209 @@ static int64_t g_devremap_calls = 0;
 static int64_t g_devremap_offers = 0;   // hosted-expert inputs offered to the remap, and how many it declined
 static int64_t g_devremap_declined = 0;
 
+static bool    g_adapt_async       = true;
+static float   g_adapt_decay       = 0.97f;
+static int     g_adapt_swaps       = 160;
+static int     g_adapt_every       = 1;
+static int64_t g_adapt_rounds      = 0;
+static int64_t g_adapt_swaps_done  = 0;
+
+static std::mutex              g_adapt_q_mu;
+static std::condition_variable g_adapt_cv;
+static std::deque<int>         g_adapt_queue;
+static std::thread             g_adapt_thread;
+static bool                    g_adapt_stop = false;
+static cudaStream_t            g_adapt_streams[GGML_CUDA_MAX_DEVICES] = {};
+
+static cudaStream_t adapt_stream_for_device_locked(int device) {
+    if (device < 0 || device >= GGML_CUDA_MAX_DEVICES) {
+        return nullptr;
+    }
+    if (g_adapt_streams[device] == nullptr) {
+        device_guard dg(device);
+        cudaStream_t s = nullptr;
+        if (cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking) == cudaSuccess) {
+            g_adapt_streams[device] = s;
+        } else {
+            (void) cudaGetLastError();
+        }
+    }
+    return g_adapt_streams[device];
+}
+
+static void adapt_refresh_env() {
+    if (const char * e = getenv("MOE_ADAPT_ASYNC")) {
+        g_adapt_async = atoi(e) != 0;
+    }
+    if (const char * e = getenv("MOE_ADAPT_DECAY")) {
+        const float v = (float) atof(e);
+        if (v > 0.0f && v <= 1.0f) {
+            g_adapt_decay = v;
+        }
+    }
+    if (const char * e = getenv("MOE_ADAPT_SWAPS")) {
+        const int v = atoi(e);
+        if (v >= 0) {
+            g_adapt_swaps = v;
+        }
+    }
+    if (const char * e = getenv("MOE_ADAPT_EVERY")) {
+        const int v = atoi(e);
+        if (v >= 1) {
+            g_adapt_every = v;
+        }
+    }
+}
+
+static void adapt_run_table_locked(table_t & t) {
+    if (!g_enabled || !g_sized || t.arena == nullptr || t.slots <= 0 || t.identity || t.fill_failed ||
+        t.adapt_in_flight || !g_fill || t.host == nullptr || g_adapt_swaps <= 0) {
+        return;
+    }
+    if ((int) t.ema_usage.size() != t.n_experts || (int) t.slot_expert.size() != t.slots) {
+        return;
+    }
+    cudaStream_t as = adapt_stream_for_device_locked(t.device);
+    if (as == nullptr || t.adapt_ev == nullptr) {
+        return;
+    }
+    if ((int) t.adapt_slot_busy.size() != t.slots) {
+        t.adapt_slot_busy.assign((size_t) t.slots, 0);
+    }
+
+    std::vector<std::pair<float, int32_t>> cand;
+    std::vector<std::pair<float, int32_t>> vict;
+    for (int32_t e = 0; e < t.n_experts; e++) {
+        if (t.expert_slot.find(e) == t.expert_slot.end()) {
+            const float u = t.ema_usage[(size_t) e];
+            if (u >= 2.0f) {
+                cand.emplace_back(u, e);
+            }
+        }
+    }
+    for (int32_t s = 0; s < t.slots; s++) {
+        if (t.adapt_slot_busy[(size_t) s]) {
+            continue;
+        }
+        const int32_t e = t.slot_expert[(size_t) s];
+        if (e < 0) {
+            cand.empty() ? (void) 0 : (void) 0;
+            vict.emplace_back(-1e9f, s);   // empty slot: always prefer filling it first
+        } else {
+            vict.emplace_back(t.ema_usage[(size_t) e], s);
+        }
+    }
+    if (cand.empty() || vict.empty()) {
+        return;
+    }
+    std::sort(cand.begin(), cand.end(), [](const auto & a, const auto & b) { return a.first > b.first; });
+    const size_t nc = std::min(cand.size(), vict.size());
+    std::partial_sort(vict.begin(), vict.begin() + (ptrdiff_t) nc, vict.end(),
+                      [](const auto & a, const auto & b) { return a.first < b.first; });
+
+    device_guard dg(t.device);
+    if (t.compute_ev != nullptr) {
+        (void) cudaStreamWaitEvent(as, t.compute_ev, 0);
+    }
+
+    host_pool_t * pool = table_pool_locked(t);
+    int n_queued = 0;
+    const int max_swaps = std::min<int>(g_adapt_swaps, (int) nc);
+    for (int i = 0; i < max_swaps; i++) {
+        const float   cu   = cand[(size_t) i].first;
+        const int32_t ce   = cand[(size_t) i].second;
+        const float   vu   = vict[(size_t) i].first;
+        const int32_t slot = vict[(size_t) i].second;
+        if (vu > -1e8f && cu < vu + 1.0f) {
+            break;
+        }
+        expert_src_t hsrc;
+        const char * why = nullptr;
+        if (!expert_host_src(t, ce, pool, /*allow_empty_fill*/ true, &hsrc, &why)) {
+            continue;
+        }
+        const int32_t ve = t.slot_expert[(size_t) slot];
+        if (ve >= 0) {
+            t.expert_slot.erase(ve);
+            t.slot_expert[(size_t) slot] = -1;
+            t.evictions++;
+            t.slot_dirty = true;
+        }
+        t.adapt_slot_busy[(size_t) slot] = 1;
+        char * dst = (char *) t.arena + (size_t) slot * t.expert_bytes;
+        const cudaError_t err = copy_slot_from_src(t, dst, hsrc, as);
+        if (err == cudaSuccess) {
+            expert_src_done(t, pool, hsrc, as, /*retire*/ false);
+            t.adapt_pending.push_back({ slot, ce, ve });
+            n_queued++;
+        } else {
+            expert_src_done(t, pool, hsrc, as, /*retire*/ false);
+            t.adapt_slot_busy[(size_t) slot] = 0;
+        }
+    }
+    if (n_queued > 0) {
+        if (cudaEventRecord(t.adapt_ev, as) == cudaSuccess) {
+            t.adapt_in_flight = true;
+            g_adapt_rounds++;
+            g_adapt_swaps_done += n_queued;
+        } else {
+            (void) cudaGetLastError();
+            t.adapt_pending.clear();
+            std::fill(t.adapt_slot_busy.begin(), t.adapt_slot_busy.end(), 0);
+        }
+    }
+}
+
+static void adapt_worker_loop() {
+    for (;;) {
+        int id = -1;
+        {
+            std::unique_lock<std::mutex> qlk(g_adapt_q_mu);
+            g_adapt_cv.wait(qlk, [] { return g_adapt_stop || !g_adapt_queue.empty(); });
+            if (g_adapt_stop && g_adapt_queue.empty()) {
+                return;
+            }
+            id = g_adapt_queue.front();
+            g_adapt_queue.pop_front();
+        }
+        std::lock_guard<std::mutex> lock(g_mutex);
+        if (id >= 0 && id < (int) g_tables.size()) {
+            table_t & t = g_tables[(size_t) id];
+            t.adapt_queued = false;
+            adapt_run_table_locked(t);
+        }
+    }
+}
+
+static void adapt_ensure_worker_started() {
+    std::lock_guard<std::mutex> qlk(g_adapt_q_mu);
+    if (!g_adapt_thread.joinable()) {
+        g_adapt_stop = false;
+        g_adapt_thread = std::thread(adapt_worker_loop);
+    }
+}
+
+static void adapt_stop_worker() {
+    std::thread to_join;
+    {
+        std::lock_guard<std::mutex> qlk(g_adapt_q_mu);
+        g_adapt_stop = true;
+        g_adapt_queue.clear();
+        to_join = std::move(g_adapt_thread);
+    }
+    g_adapt_cv.notify_all();
+    if (to_join.joinable()) {
+        to_join.join();
+    }
+    for (int d = 0; d < GGML_CUDA_MAX_DEVICES; d++) {
+        if (g_adapt_streams[d] != nullptr) {
+            device_guard dg(d);
+            (void) cudaStreamDestroy(g_adapt_streams[d]);
+            g_adapt_streams[d] = nullptr;
+        }
+    }
+}
+
 struct devremap_batch_t {
     const void *     ids    = nullptr;
     int64_t          s1     = 0;
@@ -12994,7 +13348,9 @@ static bool devremap_alloc_locked(table_t & t) {
         cudaHostAlloc((void **) &t.dr_lag_host, lb, cudaHostAllocPortable | cudaHostAllocMapped) != cudaSuccess ||
         cudaHostGetDevicePointer((void **) &t.dr_lag_dev, t.dr_lag_host, 0) != cudaSuccess ||
         cudaEventCreateWithFlags(&t.dr_map_ev, cudaEventDisableTiming) != cudaSuccess ||
-        cudaEventCreateWithFlags(&t.dr_lag_ev, cudaEventDisableTiming) != cudaSuccess) {
+        cudaEventCreateWithFlags(&t.dr_lag_ev, cudaEventDisableTiming) != cudaSuccess ||
+        cudaEventCreateWithFlags(&t.adapt_ev, cudaEventDisableTiming) != cudaSuccess ||
+        cudaEventCreateWithFlags(&t.compute_ev, cudaEventDisableTiming) != cudaSuccess) {
         (void) cudaGetLastError();
         devremap_free_locked(t);
         t.dr_failed = true;
@@ -13028,11 +13384,38 @@ static bool devremap_ok_locked(const table_t & t, int64_t n_used, int64_t n_tok,
 }
 
 // The one-call-late policy and the map upload for one table.  False: decline (the eager path serves the input).
-static bool devremap_prep_locked(table_t & t, void * stream) {
+static bool devremap_prep_locked(table_t & t, int table_id, void * stream) {
     if (t.dr_device < 0 && !devremap_alloc_locked(t)) {
         return false;
     }
     const cudaStream_t s = (cudaStream_t) stream;
+    if (g_adapt_async) {
+        adapt_ensure_worker_started();
+        // 0. Commit any completed out-of-band adapt swaps (non-blocking).
+        if (t.adapt_in_flight && t.adapt_ev != nullptr) {
+            if (cudaEventQuery(t.adapt_ev) == cudaSuccess) {
+                for (const auto & sw : t.adapt_pending) {
+                    if (sw.slot >= 0 && sw.slot < t.slots) {
+                        t.slot_expert[(size_t) sw.slot] = sw.cand;
+                        t.expert_slot[sw.cand] = sw.slot;
+                        if (sw.slot < (int) t.adapt_slot_busy.size()) {
+                            t.adapt_slot_busy[(size_t) sw.slot] = 0;
+                        }
+                        if (sw.slot < (int) t.slot_prov.size()) { t.slot_prov[(size_t) sw.slot] = 0; }
+                        if (sw.slot < (int) t.slot_land.size()) { t.slot_land[(size_t) sw.slot] = 0; }
+                        t.fills++;
+                        g_acc_fills++;
+                        g_fill_bytes += (int64_t) t.expert_bytes;
+                        t.slot_dirty = true;
+                    }
+                }
+                t.adapt_pending.clear();
+                t.adapt_in_flight = false;
+            } else {
+                (void) cudaGetLastError();
+            }
+        }
+    }
     // 1. The residency policy on the previous call's routing (never block: not back yet = skip this call's policy).
     if (t.dr_lag_n > 0) {
         const bool lag_ready = t.dr_lag_flag ? __atomic_load_n(&t.dr_lag_host[t.dr_cap], __ATOMIC_ACQUIRE) == t.dr_lag_seq
@@ -13056,12 +13439,57 @@ static bool devremap_prep_locked(table_t & t, void * stream) {
                 }
             }
         }
-        for (int i = 0; i < n; i++) {
-            bool cold = false;
-            (void) access_locked(t, t.dr_lag_host[i], stream, t.dr_lag_host, n, &cold);
-        }
-        if (t.arena == nullptr || t.slots <= 0) {
-            return false;
+        if (g_adapt_async) {
+            // Out-of-band EMA usage update: zero fills or demotes on `ctx->stream()`.
+            if ((int) t.ema_usage.size() != t.n_experts && t.n_experts > 0) {
+                t.ema_usage.assign((size_t) t.n_experts, 0.0f);
+                const auto & hv = heat_rank_vec(t);
+                if ((int) hv.size() == t.n_experts) {
+                    uint32_t mx = 1;
+                    for (uint32_t v : hv) { if (v > mx) mx = v; }
+                    for (int e = 0; e < t.n_experts; e++) {
+                        t.ema_usage[(size_t) e] = 2.0f * (float) hv[(size_t) e] / (float) mx;
+                    }
+                }
+            }
+            t.clock++;
+            for (int i = 0; i < n; i++) {
+                const int32_t e = t.dr_lag_host[i];
+                if (e >= 0 && e < t.n_experts) {
+                    t.ema_usage[(size_t) e] += 1.0f;
+                    if (t.expert_slot.find(e) != t.expert_slot.end()) {
+                        t.hits++;
+                        g_acc_hits++;
+                    } else {
+                        t.misses++;
+                        g_acc_colds++;
+                        g_cold_bytes += (int64_t) t.expert_bytes;
+                    }
+                }
+            }
+            t.ema_steps++;
+            if (g_adapt_every <= 1 || (t.ema_steps % g_adapt_every) == 0) {
+                for (float & u : t.ema_usage) {
+                    u *= g_adapt_decay;
+                }
+            }
+            if (!t.adapt_in_flight && !t.adapt_queued && t.compute_ev != nullptr) {
+                (void) cudaEventRecord(t.compute_ev, s);
+                t.adapt_queued = true;
+                {
+                    std::lock_guard<std::mutex> qlk(g_adapt_q_mu);
+                    g_adapt_queue.push_back(table_id);
+                }
+                g_adapt_cv.notify_one();
+            }
+        } else {
+            for (int i = 0; i < n; i++) {
+                bool cold = false;
+                (void) access_locked(t, t.dr_lag_host[i], stream, t.dr_lag_host, n, &cold);
+            }
+            if (t.arena == nullptr || t.slots <= 0) {
+                return false;
+            }
         }
     }
     // 2. The device map, re-uploaded only after a residency change.
@@ -13195,7 +13623,7 @@ bool moe_cache_remap_dev(const ggml_tensor * weight, const ggml_tensor * weight_
     }
     device_guard       dg(t.device);
     const cudaStream_t s = (cudaStream_t) stream;
-    if (!devremap_prep_locked(t, stream)) {
+    if (!devremap_prep_locked(t, id, stream)) {
         return decline();
     }
     moe_devremap_jobs jobs = {};
@@ -13217,7 +13645,7 @@ bool moe_cache_remap_dev(const ggml_tensor * weight, const ggml_tensor * weight_
                 !devremap_ok_locked(u, n_used, n_tok, device)) {
                 continue;
             }
-            if (!devremap_prep_locked(u, stream)) {
+            if (!devremap_prep_locked(u, k, stream)) {
                 u.remap_n_used  = 0;
                 u.remap_prefill = false;
                 u.dr_lag_n      = 0;
@@ -13699,6 +14127,12 @@ void moe_cache_init(int device) {
     {
         std::lock_guard<std::mutex> lock(g_mutex);
         ensure_env();
+        adapt_refresh_env();
+        if (g_heat_on) {
+            if (const char * prof = getenv("MOE_EXPERT_PROFILE"); prof != nullptr && prof[0] != '\0') {
+                strp_profile_load_locked(prof);
+            }
+        }
         if (!g_init_done) {
             g_init_done = true;
             // r233 (issue #278): a run-time kill switch for the pinned tier.  Setting `g_pinned_off` here is
@@ -13945,6 +14379,11 @@ static void report_locked() {
     if (g_devremap_offers > 0 || g_devremap_calls > 0) {
         GGML_LOG_INFO("%s: device remap: %lld tables served, %lld of %lld offers declined\n", __func__,
                       (long long) g_devremap_calls, (long long) g_devremap_declined, (long long) g_devremap_offers);
+    }
+    if (g_adapt_async && (g_adapt_rounds > 0 || g_adapt_swaps_done > 0)) {
+        GGML_LOG_INFO("%s: async adapt: %lld round(s), %lld swap(s) (decay=%.3f, budget=%d, every=%d)\n",
+                      __func__, (long long) g_adapt_rounds, (long long) g_adapt_swaps_done,
+                      (double) g_adapt_decay, g_adapt_swaps, g_adapt_every);
     }
     // wip/apu-expert-gtt P4: the transport line is the TIER's too.  The gate used to be "the pool did fills",
     // which an APU never satisfies (no pool: pinning is refused on an integrated device), so the arm the tier
