@@ -1,3 +1,4 @@
+#define GGML_CUDA_TQ_SHARED_LUT 1
 #include "mmvq-moe.cuh"
 #include "mmvq-vecdot.cuh"
 #include "mmvq.cuh"
@@ -84,6 +85,12 @@ static __global__ void mul_mat_vec_q_moe(
     const int      blocks_per_row_x = ncols_x / qk;
 
     const uint32_t channel_dst = shared_expert ? 0 : blockIdx.y;
+
+#if defined(GGML_CUDA_TQ_SHARED_LUT) && !defined(GGML_CUDA_TQ_F32_DOT)
+    if constexpr (ggml_cuda_type_is_tq(type)) {
+        tq_lut_i8_load_shared(threadIdx.y*warp_size + threadIdx.x, blockDim.y*warp_size); // all threads, before any return
+    }
+#endif
 
     if (token_idx >= ncols_dst) {
         return;
@@ -526,4 +533,7 @@ GGML_CUDA_MMVQ_MOE_INSTANTIATE(GGML_TYPE_IQ1_M)
 GGML_CUDA_MMVQ_MOE_INSTANTIATE(GGML_TYPE_IQ4_NL)
 GGML_CUDA_MMVQ_MOE_INSTANTIATE(GGML_TYPE_IQ4_XS)
 GGML_CUDA_MMVQ_MOE_INSTANTIATE(GGML_TYPE_IQ3_S)
+GGML_CUDA_MMVQ_MOE_INSTANTIATE(GGML_TYPE_TQ2_T)
+GGML_CUDA_MMVQ_MOE_INSTANTIATE(GGML_TYPE_TQK6)
+GGML_CUDA_MMVQ_MOE_INSTANTIATE(GGML_TYPE_TQK7)
 #undef GGML_CUDA_MMVQ_MOE_INSTANTIATE
