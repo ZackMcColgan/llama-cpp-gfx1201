@@ -3683,7 +3683,7 @@ const std::vector<double> & common_speculative_get_synth_probs(const common_spec
 
 uint32_t common_speculative_draft_n_ubatch(uint32_t n_ubatch_tgt) {
     const char * e = getenv("MTP_DRAFT_N_UBATCH");
-    const int64_t draft_ub = e != nullptr ? atoll(e) : 512;   // 0 = no cap (use the target's -ub)
+    const int64_t draft_ub = e != nullptr ? atoll(e) : 64;   // 0 = no cap (use the target's -ub)
     if (draft_ub > 0) {
         return (uint32_t) std::max<int64_t>(1, std::min<int64_t>(draft_ub, (int64_t) n_ubatch_tgt));
     }
