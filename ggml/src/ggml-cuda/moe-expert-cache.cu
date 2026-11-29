@@ -7329,20 +7329,22 @@ void alloc_all_locked() {
                 if (moe_win32_query_dxgi_vram(&dxgi_budget, &dxgi_usage)) {
                     static const uint64_t wddm_reserve = []() -> uint64_t {
                         const char * e = getenv("MOE_WDDM_RESERVE_MIB");
-                        return (e ? (uint64_t) std::max(512, atoi(e)) : 1280ULL) * 1024 * 1024;
+                        return (e ? (uint64_t) std::max(512, atoi(e)) : 512ULL) * 1024 * 1024;
                     }();
-                    const uint64_t target_usage = dxgi_budget > wddm_reserve ? dxgi_budget - wddm_reserve : 0;
-                    const uint64_t excess = dxgi_usage > target_usage ? dxgi_usage - target_usage : 0;
-                    const size_t dxgi_cap = budget > (size_t) excess ? budget - (size_t) excess : 0;
+                    static const uint64_t hard_clamp = 15000ULL * 1024 * 1024;
+                    const uint64_t dxgi_minus_reserve = dxgi_budget > wddm_reserve ? dxgi_budget - wddm_reserve : 0;
+                    const uint64_t target_usage = std::min(dxgi_minus_reserve, hard_clamp);
+                    const uint64_t max_add = target_usage > dxgi_usage ? target_usage - dxgi_usage : 0;
+                    const size_t dxgi_cap = (size_t) std::min<uint64_t>(budget, max_add);
                     GGML_LOG_WARN("%s: device %d: WDDM DXGI dedicated budget=%.1f MiB, current_usage=%.1f MiB, "
-                                  "reserve=%.1f MiB -> target_usage=%.1f MiB (excess=%.1f MiB); "
+                                  "reserve=%.1f MiB -> target_usage=%.1f MiB (max_add=%.1f MiB); "
                                   "arena cap %.1f MiB -> %.1f MiB\n",
                                   __func__, d,
                                   (double) dxgi_budget / (1024 * 1024),
                                   (double) dxgi_usage / (1024 * 1024),
                                   (double) wddm_reserve / (1024 * 1024),
                                   (double) target_usage / (1024 * 1024),
-                                  (double) excess / (1024 * 1024),
+                                  (double) max_add / (1024 * 1024),
                                   (double) budget / (1024 * 1024),
                                   (double) dxgi_cap / (1024 * 1024));
                     if (dxgi_cap < budget) {
