@@ -1181,7 +1181,7 @@ static bool ggml_cuda_slab_init_locked(int device, ggml_cuda_slab & s, size_t wo
     if (dxgi_active) {
         const char * env_res = getenv("GGML_CUDA_SLAB_RESERVE_MIB");
         // Reserve draft aux plus runtime/hipBLAS headroom loaded after SLAB_INIT.
-        const size_t runtime_headroom = 6 * s.chunk;
+        const size_t runtime_headroom = 4 * s.chunk;
         reserve_for_init = env_res != NULL ? ((size_t) atoll(env_res) << 20) : (g_slab_aux_reserve_bytes + runtime_headroom);
     } else {
         avail = free_b;
@@ -1257,7 +1257,7 @@ static bool ggml_cuda_slab_init_locked(int device, ggml_cuda_slab & s, size_t wo
     size_t scratch_bytes = 0;
     {
         const char * env_sc = getenv("GGML_CUDA_STATIC_SCRATCH_MB");
-        const long long sc_mb = env_sc ? atoll(env_sc) : 128;
+        const long long sc_mb = env_sc ? atoll(env_sc) : 64;
         if (sc_mb > 0) {
             const size_t sc_req = ggml_cuda_slab_up((size_t) sc_mb << 20, s.chunk);
             const size_t sc_cap = 2 * s.chunk;
