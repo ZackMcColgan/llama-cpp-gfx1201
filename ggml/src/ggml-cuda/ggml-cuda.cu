@@ -426,6 +426,20 @@ static void ggml_cuda_outside_alloc_note(int device, size_t size) {
     }
 }
 
+static std::atomic<uint64_t> g_device_malloc_count[GGML_CUDA_MAX_DEVICES] = {};
+
+static bool ggml_cuda_malloc_count_enabled() {
+    static const bool enabled = getenv("GGML_CUDA_MALLOC_COUNT") != nullptr;
+    return enabled;
+}
+
+uint64_t ggml_cuda_device_malloc_count(int device) {
+    if (device < 0 || device >= GGML_CUDA_MAX_DEVICES) {
+        return 0;
+    }
+    return g_device_malloc_count[device].load(std::memory_order_relaxed);
+}
+
 cudaError_t ggml_cuda_device_malloc(void ** ptr, size_t size, int device) {
     ggml_cuda_set_device(device);   // the floor reads the free VRAM of the CURRENT device
     if (ggml_cuda_min_free_refuses(size, device)) {
@@ -455,6 +469,13 @@ cudaError_t ggml_cuda_device_malloc(void ** ptr, size_t size, int device) {
 #endif // defined(GGML_USE_HIP)
     } else {
         err = cudaMalloc(ptr, size);
+    }
+    if (err == cudaSuccess && ggml_cuda_malloc_count_enabled() && device >= 0 && device < GGML_CUDA_MAX_DEVICES) {
+        const uint64_t n = g_device_malloc_count[device].fetch_add(1, std::memory_order_relaxed) + 1;
+        static const bool verbose = atoi(getenv("GGML_CUDA_MALLOC_COUNT") ? getenv("GGML_CUDA_MALLOC_COUNT") : "0") >= 2;
+        if (verbose) {
+            GGML_LOG_WARN("hipMalloc[%d] #%llu: %.3f MiB\n", device, (unsigned long long) n, (double) size / 1048576.0);
+        }
     }
     if (err == cudaErrorMemoryAllocation) {
         (void) cudaGetLastError();
@@ -968,6 +989,101 @@ static size_t ggml_cuda_pool_wide_min_bytes() {
     return v;
 }
 
+struct ggml_cuda_static_scratch_pool {
+    std::mutex mtx;
+    void * base = nullptr;
+    size_t total_size = 0;
+    bool init_done = false;
+    struct block {
+        size_t offset;
+        size_t size;
+    };
+    std::vector<block> free_list;
+
+    void init(int device) {
+        std::lock_guard<std::mutex> lock(mtx);
+        if (init_done) {
+            return;
+        }
+        init_done = true;
+        const char * env = getenv("GGML_CUDA_STATIC_SCRATCH_MB");
+        const long long mb = env ? atoll(env) : 1024;
+        if (mb <= 0) {
+            return;
+        }
+        total_size = (size_t) mb << 20;
+        ggml_cuda_set_device(device);
+        if (cudaMalloc(&base, total_size) != cudaSuccess) {
+            (void) cudaGetLastError();
+            GGML_LOG_WARN(GGML_CUDA_NAME " static scratch[%d]: failed to allocate %lld MiB, falling back to dynamic pool\n", device, mb);
+            base = nullptr;
+            total_size = 0;
+            return;
+        }
+        free_list.push_back({0, total_size});
+        GGML_LOG_INFO(GGML_CUDA_NAME " static scratch[%d]: %lld MiB @ %p\n", device, mb, base);
+    }
+
+    void * alloc(size_t size, size_t * actual_size) {
+        if (!base) {
+            return nullptr;
+        }
+        const size_t aligned = 256 * ((size + 255) / 256);
+        std::lock_guard<std::mutex> lock(mtx);
+        size_t best_idx = free_list.size();
+        size_t best_diff = SIZE_MAX;
+        for (size_t i = 0; i < free_list.size(); ++i) {
+            if (free_list[i].size >= aligned) {
+                const size_t diff = free_list[i].size - aligned;
+                if (diff < best_diff) {
+                    best_diff = diff;
+                    best_idx = i;
+                    if (diff == 0) {
+                        break;
+                    }
+                }
+            }
+        }
+        if (best_idx == free_list.size()) {
+            return nullptr;
+        }
+        const size_t off = free_list[best_idx].offset;
+        if (free_list[best_idx].size == aligned) {
+            free_list.erase(free_list.begin() + best_idx);
+        } else {
+            free_list[best_idx].offset += aligned;
+            free_list[best_idx].size   -= aligned;
+        }
+        *actual_size = aligned;
+        return static_cast<char *>(base) + off;
+    }
+
+    bool free_if_owned(void * ptr, size_t size) {
+        if (!base || ptr < base || ptr >= static_cast<char *>(base) + total_size) {
+            return false;
+        }
+        const size_t off = static_cast<const char *>(ptr) - static_cast<const char *>(base);
+        const size_t aligned = 256 * ((size + 255) / 256);
+        std::lock_guard<std::mutex> lock(mtx);
+        size_t pos = 0;
+        while (pos < free_list.size() && free_list[pos].offset < off) {
+            ++pos;
+        }
+        free_list.insert(free_list.begin() + pos, {off, aligned});
+        if (pos + 1 < free_list.size() && free_list[pos].offset + free_list[pos].size == free_list[pos + 1].offset) {
+            free_list[pos].size += free_list[pos + 1].size;
+            free_list.erase(free_list.begin() + pos + 1);
+        }
+        if (pos > 0 && free_list[pos - 1].offset + free_list[pos - 1].size == free_list[pos].offset) {
+            free_list[pos - 1].size += free_list[pos].size;
+            free_list.erase(free_list.begin() + pos);
+        }
+        return true;
+    }
+};
+
+static ggml_cuda_static_scratch_pool g_static_scratch[GGML_CUDA_MAX_DEVICES];
+
 struct ggml_cuda_pool_leg : public ggml_cuda_pool {
     static const int MAX_BUFFERS = 256;
     // wip/slab-transient-absorption (step 2b): concurrent wide-band blocks one pool can hold.  The band
@@ -1009,6 +1125,9 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
         const char * cap = getenv("GGML_CUDA_POOL_CACHE_MB");
         const long long mb = cap ? atoll(cap) : 0;
         cache_cap = mb > 0 ? (size_t) mb << 20 : 0;
+        if (device >= 0 && device < GGML_CUDA_MAX_DEVICES) {
+            g_static_scratch[device].init(device);
+        }
     }
 
     bool set_wide_routing(bool on) override {
@@ -1171,6 +1290,11 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
             b.size = 0;
             return ptr;
         }
+        if (device >= 0 && device < GGML_CUDA_MAX_DEVICES) {
+            if (void * sp = g_static_scratch[device].alloc(size, actual_size)) {
+                return sp;
+            }
+        }
         void * ptr;
         size_t look_ahead_size = (size_t) (1.05 * size);
         look_ahead_size = 256 * ((look_ahead_size + 255)/256);
@@ -1272,6 +1396,9 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
                 return;
             }
             ggml_cuda_slab_wide_aux_free(device, ptr, size_b);
+            return;
+        }
+        if (device >= 0 && device < GGML_CUDA_MAX_DEVICES && g_static_scratch[device].free_if_owned(ptr, size)) {
             return;
         }
         for (int i = 0; i < MAX_BUFFERS; ++i) {
@@ -1615,6 +1742,9 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
                 return;
             }
             ggml_cuda_slab_wide_aux_free(device, ptr, size_b);
+            return;
+        }
+        if (device >= 0 && device < GGML_CUDA_MAX_DEVICES && g_static_scratch[device].free_if_owned(ptr, size)) {
             return;
         }
 
