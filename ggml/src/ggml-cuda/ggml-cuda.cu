@@ -8242,7 +8242,11 @@ bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct ggml_tens
             if ((synth_100hit || synth_100hit_disjoint) && dst->src[2] && dst->src[2]->type == GGML_TYPE_I32) {
                 const int64_t n_expert_used = dst->src[2]->ne[0];
                 const int64_t n_tokens      = dst->src[2]->ne[1];
-                std::vector<int32_t> h_ids((size_t) (n_expert_used * n_tokens));
+                const size_t  n_ids         = (size_t) (n_expert_used * n_tokens);
+                static std::vector<int32_t> h_ids;
+                if (h_ids.size() < n_ids) {
+                    h_ids.resize(n_ids);
+                }
                 for (int64_t t = 0; t < n_tokens; ++t) {
                     for (int64_t k = 0; k < n_expert_used; ++k) {
                         h_ids[(size_t) (t * n_expert_used + k)] = synth_100hit_disjoint
@@ -8250,7 +8254,7 @@ bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct ggml_tens
                             : (int32_t) k;
                     }
                 }
-                CUDA_CHECK(cudaMemcpyAsync(dst->src[2]->data, h_ids.data(), h_ids.size() * sizeof(int32_t),
+                CUDA_CHECK(cudaMemcpyAsync(dst->src[2]->data, h_ids.data(), n_ids * sizeof(int32_t),
                                            cudaMemcpyHostToDevice, ctx.stream()));
             }
             hipStreamCaptureStatus cap_status = hipStreamCaptureStatusNone;
