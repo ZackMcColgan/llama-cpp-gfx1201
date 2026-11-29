@@ -12640,13 +12640,20 @@ static void ggml_backend_cuda_device_moe_cache_forget(ggml_backend_dev_t dev) {
     }
 }
 
+static void reclaim_post_prefill(int device) {
+    if (device >= 0 && device < GGML_CUDA_MAX_DEVICES) {
+        g_static_scratch[device].init(device);
+    }
+    (void) moe_cache_rearm();
+}
+
 static bool ggml_backend_cuda_device_moe_cache_rearm(ggml_backend_dev_t dev) {
     // OPEN 2 (TODO #42): re-arm the expert-cache arena after a compute-buffer drop returned the VRAM.
-    (void) dev;
-    const bool rearmed = moe_cache_rearm();
+    auto * dev_ctx = (ggml_backend_cuda_device_context *) dev->context;
+    reclaim_post_prefill(dev_ctx ? dev_ctx->device : 0);
     // Debug validator (no-op unless MOE_EXPERT_CACHE_VALIDATE is set); runs outside the cache lock.
     moe_cache_validate("after-rearm");
-    return rearmed;
+    return true;
 }
 
 // issue #130: route the host-pool entry points through the device API so that libllama does not
