@@ -7327,7 +7327,10 @@ void alloc_all_locked() {
             if (g_auto) {
                 uint64_t dxgi_budget = 0, dxgi_usage = 0;
                 if (moe_win32_query_dxgi_vram(&dxgi_budget, &dxgi_usage)) {
-                    const uint64_t wddm_reserve = 512ULL * 1024 * 1024;
+                    static const uint64_t wddm_reserve = []() -> uint64_t {
+                        const char * e = getenv("MOE_WDDM_RESERVE_MIB");
+                        return (e ? (uint64_t) std::max(512, atoi(e)) : 1280ULL) * 1024 * 1024;
+                    }();
                     const uint64_t target_usage = dxgi_budget > wddm_reserve ? dxgi_budget - wddm_reserve : 0;
                     const uint64_t excess = dxgi_usage > target_usage ? dxgi_usage - target_usage : 0;
                     const size_t dxgi_cap = budget > (size_t) excess ? budget - (size_t) excess : 0;
@@ -13246,7 +13249,11 @@ bool moe_cache_update_host(const ggml_tensor * weight, const ggml_tensor * weigh
             const int32_t e = id_at(tok, j);
             const auto it = t.expert_slot.find(e);
             static const bool force_all_cpu = getenv("AGY_CPU_SPLIT_ALL") != nullptr;
-            if (!force_all_cpu && it != t.expert_slot.end()) {
+            static const int  force_k = [] {
+                const char * e = getenv("AGY_SPLIT_FORCE_K");
+                return (e && e[0]) ? atoi(e) : -1;
+            }();
+            if (!force_all_cpu && !(force_k >= 0 && j == force_k) && it != t.expert_slot.end()) {
                 remap[(size_t) tok * n_used + j] = it->second;
                 if (cpu_split) {
                     t.cpu_split_has_hits = true;
