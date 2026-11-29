@@ -170,6 +170,184 @@ static __global__ void mul_mat_vec_q_moe_grouped(
     }
 }
 
+#if defined(GGML_CUDA_TQ_SHARED_LUT) && !defined(GGML_CUDA_TQ_F32_DOT)
+// Wave32-native fused dynamic-m grouped MoE kernel for TQK6/TQK7 (m=1..4):
+// - Loads and dequantizes each unique expert's weights ONCE per step regardless of how many tokens route to it.
+// - Fuses gate and up projections into a single launch per expert group when has_gate is true.
+// - Uses c_rows_per_block=2 to keep register pressure low and scratch=0.
+template <ggml_type type, int c_rows_per_block, bool has_gate>
+__launch_bounds__(32, 1)
+static __global__ void mul_mat_vec_q_moe_grouped_v2(
+        const void * vx_ptr, const void * vgate_ptr, const void * vy_ptr, float * dst_ptr,
+        const int32_t * __restrict__ grp_expert,
+        const int32_t * __restrict__ grp_offset,
+        const int32_t * __restrict__ grp_count,
+        const int32_t * __restrict__ grp_pairs,
+        const int32_t * __restrict__ d_ngrp,
+        const uint32_t ncols_x, const uint3 nchannels_y, const uint32_t nrows_x,
+        const uint32_t stride_row_x, const uint32_t stride_col_y, const uint32_t stride_col_dst,
+        const uint32_t stride_channel_x, const uint32_t stride_channel_y, const uint32_t stride_channel_dst,
+        const ggml_glu_op active_glu, const float glu_limit,
+        const void * cold_base, const uint32_t n_res_cold,
+        const uint32_t cold_channel_stride, const uint32_t cold_row_stride,
+        const void * cold_gate_base, const uint32_t cold_gate_n_res,
+        const uint32_t cold_gate_channel_stride, const uint32_t cold_gate_row_stride) {
+    const int32_t g = (int32_t) blockIdx.y;
+    if (g >= *d_ngrp) {
+        return;
+    }
+    const int row0 = c_rows_per_block * (int) blockIdx.x;
+    if (row0 >= (int) nrows_x) {
+        return;
+    }
+    constexpr int qk = ggml_cuda_type_traits<type>::qk;
+    constexpr int qi = ggml_cuda_type_traits<type>::qi;
+    constexpr int vdr = get_vdr_mmvq(type, true);
+    constexpr int warp_size = 32;
+    typedef typename tq_block_info<type>::block_t block_t;
+
+    tq_lut_i8_load_shared(threadIdx.x, warp_size);
+
+    const int32_t raw_id = grp_expert[g];
+    const uint32_t channel_x_raw = (uint32_t) raw_id;
+    const bool cold = cold_base != nullptr && channel_x_raw >= n_res_cold;
+    const void * vx_use = cold ? cold_base : vx_ptr;
+    const uint32_t channel_x = cold ? (channel_x_raw - n_res_cold) : channel_x_raw;
+    const uint32_t stride_channel_x_use = cold ? cold_channel_stride : stride_channel_x;
+    const uint32_t stride_row_x_use     = (cold && cold_row_stride != 0) ? cold_row_stride : stride_row_x;
+    const int kbx_offset = (int) (channel_x * stride_channel_x_use + (uint32_t) row0 * stride_row_x_use);
+
+    const void * vgate_use = nullptr;
+    int kbx_gate_offset = 0;
+    uint32_t stride_row_gate_use = 0;
+    if constexpr (has_gate) {
+        const bool cold_g = cold_gate_base != nullptr && channel_x_raw >= cold_gate_n_res;
+        vgate_use = cold_g ? cold_gate_base : vgate_ptr;
+        const uint32_t ch_g = cold_g ? (channel_x_raw - cold_gate_n_res) : channel_x_raw;
+        const uint32_t sc_g = cold_g ? cold_gate_channel_stride : stride_channel_x;
+        stride_row_gate_use = (cold_g && cold_gate_row_stride != 0) ? cold_gate_row_stride : stride_row_x;
+        kbx_gate_offset = (int) (ch_g * sc_g + (uint32_t) row0 * stride_row_gate_use);
+    }
+
+    const int blocks_per_row_x = (int) ncols_x / qk;
+    const int rows_left  = (int) nrows_x - row0;
+    const int rows_valid = rows_left < c_rows_per_block ? rows_left : c_rows_per_block;
+    const int n_items    = rows_valid * blocks_per_row_x;
+    const int n_groups   = warp_size / (qi / vdr);
+    const int kqs        = vdr * (threadIdx.x % (qi / vdr));
+    const int l          = kqs / VDR_TQ_Q8_1_MMVQ;
+
+    const int32_t off = grp_offset[g];
+    const int32_t cnt = grp_count[g];
+
+    for (int32_t p0 = 0; p0 < cnt; p0 += 4) {
+        const int32_t p_end = (p0 + 4 < cnt) ? (p0 + 4) : cnt;
+        const int32_t np = p_end - p0;
+        const block_q8_1 * ys[4] = {};
+        uint32_t chs[4] = {};
+        uint32_t toks[4] = {};
+        for (int32_t k = 0; k < np; k++) {
+            const int32_t packed = grp_pairs[off + p0 + k];
+            chs[k]  = (uint32_t) (packed >> 8);
+            toks[k] = (uint32_t) (packed & 0xff);
+            const uint32_t channel_y = fastmodulo(chs[k], nchannels_y);
+            ys[k] = ((const block_q8_1 *) vy_ptr) + channel_y * stride_channel_y + toks[k] * stride_col_y;
+        }
+
+        float tmp_up[4][c_rows_per_block] = {};
+        float tmp_gate[4][c_rows_per_block] = {};
+
+        for (int it = threadIdx.x / (qi / vdr); it < n_items; it += n_groups) {
+            const int i   = it / blocks_per_row_x;
+            const int kbx = it % blocks_per_row_x;
+            const int kby = kbx * (qk / QK8_1);
+            const int row_kbx = kbx_offset + i * (int) stride_row_x_use + kbx;
+
+            // Load and dequantize up-projection weights ONCE for all np tokens
+            const block_t * b_up = (const block_t *) vx_use + row_kbx;
+            uint32_t s_up[TQ_STEPS_LANE];
+            tq_states4<type>(b_up->qs, l, s_up);
+            int w_up[TQ_STEPS_LANE];
+#pragma unroll
+            for (int j = 0; j < TQ_STEPS_LANE; ++j) {
+                const uint32_t x = (s_up[j] & TQ_STATE_MASK) * 0x9e3779b1u;
+                w_up[j] = (int) ((uint32_t) tq_lut_i8_s[x >> 21] | ((uint32_t) tq_lut_i8_s[(x >> 10) & 2047u] << 16));
+            }
+            const float d_up = __half2float(b_up->d) * TQ_LUT_I8_SCALE;
+
+            for (int32_t k = 0; k < np; k++) {
+                const block_q8_1 * b8 = &ys[k][kby] + l / 2;
+                const int * q8 = (const int *) b8->qs + 4 * (l & 1);
+                int sumi = 0;
+#pragma unroll
+                for (int j = 0; j < TQ_STEPS_LANE; ++j) {
+                    sumi = ggml_cuda_dp4a(w_up[j], q8[j], sumi);
+                }
+                tmp_up[k][i] += d_up * __low2float(b8->ds) * (float) sumi;
+            }
+
+            if constexpr (has_gate) {
+                const int row_kbx_g = kbx_gate_offset + i * (int) stride_row_gate_use + kbx;
+                const block_t * b_g = (const block_t *) vgate_use + row_kbx_g;
+                uint32_t s_g[TQ_STEPS_LANE];
+                tq_states4<type>(b_g->qs, l, s_g);
+                int w_g[TQ_STEPS_LANE];
+#pragma unroll
+                for (int j = 0; j < TQ_STEPS_LANE; ++j) {
+                    const uint32_t x = (s_g[j] & TQ_STATE_MASK) * 0x9e3779b1u;
+                    w_g[j] = (int) ((uint32_t) tq_lut_i8_s[x >> 21] | ((uint32_t) tq_lut_i8_s[(x >> 10) & 2047u] << 16));
+                }
+                const float d_g = __half2float(b_g->d) * TQ_LUT_I8_SCALE;
+
+                for (int32_t k = 0; k < np; k++) {
+                    const block_q8_1 * b8 = &ys[k][kby] + l / 2;
+                    const int * q8 = (const int *) b8->qs + 4 * (l & 1);
+                    int sumi = 0;
+#pragma unroll
+                    for (int j = 0; j < TQ_STEPS_LANE; ++j) {
+                        sumi = ggml_cuda_dp4a(w_g[j], q8[j], sumi);
+                    }
+                    tmp_gate[k][i] += d_g * __low2float(b8->ds) * (float) sumi;
+                }
+            }
+        }
+
+        for (int32_t k = 0; k < np; k++) {
+            for (int i = 0; i < c_rows_per_block; ++i) {
+                tmp_up[k][i] = warp_reduce_sum<warp_size>(tmp_up[k][i]);
+                if constexpr (has_gate) {
+                    tmp_gate[k][i] = warp_reduce_sum<warp_size>(tmp_gate[k][i]);
+                }
+            }
+            if (threadIdx.x < (uint32_t) c_rows_per_block && (c_rows_per_block == 1 || (uint32_t) (row0 + threadIdx.x) < nrows_x)) {
+                float result = tmp_up[k][threadIdx.x];
+                if constexpr (has_gate) {
+                    const float gate_value = tmp_gate[k][threadIdx.x];
+                    switch (active_glu) {
+                        case GGML_GLU_OP_SWIGLU:
+                            result *= ggml_cuda_op_silu_single(gate_value);
+                            break;
+                        case GGML_GLU_OP_GEGLU:
+                            result *= ggml_cuda_op_gelu_single(gate_value);
+                            break;
+                        case GGML_GLU_OP_SWIGLU_OAI:
+                            result = ggml_cuda_op_swiglu_oai_single(gate_value, result);
+                            break;
+                        case GGML_GLU_OP_SWIGLU_CLAMP:
+                            result = ggml_cuda_op_swiglu_clamp_single(gate_value, result, glu_limit);
+                            break;
+                        default:
+                            result = result * gate_value;
+                            break;
+                    }
+                }
+                dst_ptr[chs[k] * stride_channel_dst + toks[k] * stride_col_dst + row0 + threadIdx.x] = result;
+            }
+        }
+    }
+}
+#endif // defined(GGML_CUDA_TQ_SHARED_LUT) && !defined(GGML_CUDA_TQ_F32_DOT)
+
 // Dedicated MoE multi-token kernel.
 // Grid: (ceil(nrows_x / c_rows_per_block), nchannels_dst)
 // Block: (warp_size, ncols_dst) - each warp handles one token independently.
@@ -719,8 +897,21 @@ void mul_mat_vec_q_moe_launch(
         const char * e = getenv("GGML_CUDA_MOE_VERIFY_GROUPED");
         return e == nullptr || atoi(e) != 0;
     }();
-    if (verify_grouped_on && !has_fusion && !use_stage && ncols_dst > 1 && ncols_dst <= 8 &&
-            nchannels_dst * ncols_dst <= 256 && dev >= 0 && dev < GGML_CUDA_MAX_DEVICES) {
+    static const bool verify_grouped_v2_on = [] {
+        const char * e = getenv("GGML_CUDA_MOE_VERIFY_GROUPED_V2");
+        return e == nullptr || atoi(e) != 0;
+    }();
+    const bool v2_fusion_ok = fusion.x_bias == nullptr && fusion.gate_bias == nullptr &&
+                              fusion.x_scale == nullptr && fusion.gate_scale == nullptr &&
+                              !fusion.x_scale_channel_dst && fusion.shared_up == nullptr &&
+                              fusion.red_dst == nullptr;
+    const bool use_v2 = verify_grouped_v2_on &&
+                        (type == GGML_TYPE_TQK6 || type == GGML_TYPE_TQK7) &&
+                        warp_size == 32 && !use_stage && v2_fusion_ok &&
+                        ncols_dst > 1 && ncols_dst <= 4 &&
+                        nchannels_dst * ncols_dst <= 256 && dev >= 0 && dev < GGML_CUDA_MAX_DEVICES;
+    if (use_v2 || (verify_grouped_on && !has_fusion && !use_stage && ncols_dst > 1 && ncols_dst <= 8 &&
+            nchannels_dst * ncols_dst <= 256 && dev >= 0 && dev < GGML_CUDA_MAX_DEVICES)) {
 #if defined(GGML_USE_HIP)
         hipStreamCaptureStatus cap = hipStreamCaptureStatusNone;
         const bool capturing = (hipStreamIsCapturing(stream, &cap) == hipSuccess && cap != hipStreamCaptureStatusNone);
@@ -750,6 +941,37 @@ void mul_mat_vec_q_moe_launch(
             moe_verify_dedup_plan_kernel<<<1, 32, 0, stream>>>(
                 ids, (uint32_t) nchannels_dst, ncols_dst, ids_stride,
                 pb->d_expert, pb->d_offset, pb->d_count, pb->d_pairs, pb->d_ngrp);
+#if defined(GGML_CUDA_TQ_SHARED_LUT) && !defined(GGML_CUDA_TQ_F32_DOT)
+            if constexpr (type == GGML_TYPE_TQK6 || type == GGML_TYPE_TQK7) {
+                if (use_v2) {
+                    constexpr int v2_rpb = 2;
+                    const uint32_t v2_nblocks_rows = (uint32_t) ((nrows_x + v2_rpb - 1) / v2_rpb);
+                    const dim3 v2_nums(v2_nblocks_rows, (uint32_t) nchannels_dst * ncols_dst);
+                    const dim3 v2_dims(32, 1);
+                    const ggml_cuda_kernel_launch_params v2_params(v2_nums, v2_dims, 0, stream);
+                    if (fusion.gate != nullptr) {
+                        ggml_cuda_kernel_launch(mul_mat_vec_q_moe_grouped_v2<type, v2_rpb, true>, v2_params,
+                            vx, fusion.gate, vy, dst, pb->d_expert, pb->d_offset, pb->d_count, pb->d_pairs, pb->d_ngrp,
+                            ncols_x, nchannels_y, nrows_x,
+                            stride_row_x, stride_col_y, stride_col_dst,
+                            stride_channel_x, stride_channel_y, stride_channel_dst,
+                            fusion.glu_op, fusion.glu_limit,
+                            cold_base, (uint32_t) n_res_cold, cold_channel_stride, cold_row_stride,
+                            cold_gate_base, (uint32_t) cold_gate_n_res, cold_gate_channel_stride, cold_gate_row_stride);
+                    } else {
+                        ggml_cuda_kernel_launch(mul_mat_vec_q_moe_grouped_v2<type, v2_rpb, false>, v2_params,
+                            vx, nullptr, vy, dst, pb->d_expert, pb->d_offset, pb->d_count, pb->d_pairs, pb->d_ngrp,
+                            ncols_x, nchannels_y, nrows_x,
+                            stride_row_x, stride_col_y, stride_col_dst,
+                            stride_channel_x, stride_channel_y, stride_channel_dst,
+                            fusion.glu_op, fusion.glu_limit,
+                            cold_base, (uint32_t) n_res_cold, cold_channel_stride, cold_row_stride,
+                            nullptr, 0u, 0u, 0u);
+                    }
+                    return;
+                }
+            }
+#endif
             const dim3 g_nums(nblocks_rows, (uint32_t) nchannels_dst * ncols_dst);
             const dim3 g_dims(warp_size, 1);
             const ggml_cuda_kernel_launch_params g_params(g_nums, g_dims, 0, stream);
