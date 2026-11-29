@@ -15544,6 +15544,8 @@ struct cpu_split_state_t {
     float *                       h_dst     = nullptr;
     size_t                        dst_cap   = 0;
     cudaEvent_t                   ev_d2h    = nullptr;
+    cudaEvent_t                   ev_h2d    = nullptr;
+    bool                          h2d_pending = false;
     bool                          active    = false;
     std::vector<cpu_split_miss_t> misses;
     std::vector<char>             q_x;
@@ -15556,6 +15558,12 @@ static bool cpu_split_ensure_bufs(cpu_split_state_t & st, int device, size_t nee
     device_guard dg(device);
     if (st.ev_d2h == nullptr) {
         if (cudaEventCreateWithFlags(&st.ev_d2h, cudaEventDisableTiming) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return false;
+        }
+    }
+    if (st.ev_h2d == nullptr) {
+        if (cudaEventCreateWithFlags(&st.ev_h2d, cudaEventDisableTiming) != cudaSuccess) {
             (void) cudaGetLastError();
             return false;
         }
@@ -15740,6 +15748,10 @@ void moe_cache_cpu_split_end(const ggml_tensor * weight_cpy, const ggml_tensor *
     ctx.chunks   = st.chunks.data();
     ctx.n_chunks = (int) st.chunks.size();
 
+    if (st.h2d_pending) {
+        (void) cudaEventSynchronize(st.ev_h2d);
+        st.h2d_pending = false;
+    }
     pool.dispatch();
 
     const size_t slice_bytes = (size_t) M * sizeof(float);
@@ -15748,6 +15760,9 @@ void moe_cache_cpu_split_end(const ggml_tensor * weight_cpy, const ggml_tensor *
         char * d_ptr = (char *) dst->data + (size_t) ms.ch * dst->nb[1] + (size_t) ms.tok * dst->nb[2];
         (void) cudaMemcpyAsync(d_ptr, st.h_dst + mi * (size_t) M, slice_bytes,
                                cudaMemcpyHostToDevice, (cudaStream_t) stream);
+    }
+    if (cudaEventRecord(st.ev_h2d, (cudaStream_t) stream) == cudaSuccess) {
+        st.h2d_pending = true;
     }
     st.misses.clear();
 }
