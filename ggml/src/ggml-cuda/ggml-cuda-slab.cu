@@ -1069,7 +1069,8 @@ static bool ggml_cuda_slab_init_locked(int device, ggml_cuda_slab & s, size_t wo
         return false;
     }
     const size_t want = (free_b - reserve) / s.chunk * s.chunk;   // (W + A), chunk-aligned
-    const size_t w    = ggml_cuda_slab_up(work_min, s.chunk);
+    const size_t static_scratch = ggml_cuda_static_scratch_bytes(device);
+    const size_t w    = static_scratch > 0 ? s.chunk : ggml_cuda_slab_up(work_min, s.chunk);
     if (w == 0 || w + s.chunk > want) {
         s.declined       = true;
         s.decline_reason = "the estimated work buffer does not fit after the reserve";
@@ -2287,5 +2288,61 @@ void ggml_cuda_slab_set_compute_narrow2(bool enable) {
     } else {
         g_slab_compute_enabled = true;
         g_slab_compute_narrow2 = false;
+    }
+}
+
+void * ggml_cuda_slab_borrow_tail(int device, size_t bytes, size_t * actual_bytes) {
+    if (device < 0 || device >= GGML_CUDA_MAX_DEVICES || bytes == 0) {
+        return nullptr;
+    }
+    std::lock_guard<std::mutex> lock(g_slab_mutex);
+    ggml_cuda_slab & s = g_slabs[device];
+    if (!s.inited || s.declined || s.cache_unusable || s.chunk == 0) {
+        return nullptr;
+    }
+    const size_t need = ggml_cuda_slab_up(bytes, s.chunk);
+    auto best = s.arena_free.end();
+    for (auto it = s.arena_free.begin(); it != s.arena_free.end(); ++it) {
+        if (it->second >= need) {
+            best = it; // pick highest offset (arena tail)
+        }
+    }
+    if (best == s.arena_free.end()) {
+        return nullptr;
+    }
+    const size_t off = best->first + best->second - need;
+    if (best->second == need) {
+        s.arena_free.erase(best);
+    } else {
+        best->second -= need;
+    }
+    if (actual_bytes) {
+        *actual_bytes = need;
+    }
+    return (void *) (static_cast<char *>(s.base) + off);
+}
+
+void ggml_cuda_slab_return_tail(int device, void * ptr, size_t bytes) {
+    if (device < 0 || device >= GGML_CUDA_MAX_DEVICES || !ptr || bytes == 0) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(g_slab_mutex);
+    ggml_cuda_slab & s = g_slabs[device];
+    if (!s.inited) {
+        return;
+    }
+    const size_t off = (size_t) (static_cast<const char *>(ptr) - static_cast<const char *>(s.base));
+    auto it = s.arena_free.insert({off, bytes}).first;
+    auto next = std::next(it);
+    if (next != s.arena_free.end() && it->first + it->second == next->first) {
+        it->second += next->second;
+        s.arena_free.erase(next);
+    }
+    if (it != s.arena_free.begin()) {
+        auto prev = std::prev(it);
+        if (prev->first + prev->second == it->first) {
+            prev->second += it->second;
+            s.arena_free.erase(it);
+        }
     }
 }

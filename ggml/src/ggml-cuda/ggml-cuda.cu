@@ -994,11 +994,65 @@ struct ggml_cuda_static_scratch_pool {
     void * base = nullptr;
     size_t total_size = 0;
     bool init_done = false;
+    int dev_id = -1;
     struct block {
         size_t offset;
         size_t size;
     };
+    struct tail_region {
+        void * base = nullptr;
+        size_t size = 0;
+        std::vector<block> free_list;
+    };
     std::vector<block> free_list;
+    std::vector<tail_region> tail_regions;
+    size_t borrowed_bytes = 0;
+    size_t borrowed_peak = 0;
+
+    static void * alloc_from_list(void * region_base, std::vector<block> & list, size_t aligned, size_t * actual_size) {
+        size_t best_idx = list.size();
+        size_t best_diff = SIZE_MAX;
+        for (size_t i = 0; i < list.size(); ++i) {
+            if (list[i].size >= aligned) {
+                const size_t diff = list[i].size - aligned;
+                if (diff < best_diff) {
+                    best_diff = diff;
+                    best_idx = i;
+                    if (diff == 0) {
+                        break;
+                    }
+                }
+            }
+        }
+        if (best_idx == list.size()) {
+            return nullptr;
+        }
+        const size_t off = list[best_idx].offset;
+        if (list[best_idx].size == aligned) {
+            list.erase(list.begin() + best_idx);
+        } else {
+            list[best_idx].offset += aligned;
+            list[best_idx].size   -= aligned;
+        }
+        *actual_size = aligned;
+        return static_cast<char *>(region_base) + off;
+    }
+
+    static void free_to_list(std::vector<block> & list, size_t off, size_t aligned) {
+        size_t pos = 0;
+        while (pos < list.size() && list[pos].offset < off) {
+            ++pos;
+        }
+        list.insert(list.begin() + pos, {off, aligned});
+        if (pos + 1 < list.size() && list[pos].offset + list[pos].size == list[pos + 1].offset) {
+            list[pos].size += list[pos + 1].size;
+            list.erase(list.begin() + pos + 1);
+        }
+        if (pos > 0 && list[pos - 1].offset + list[pos - 1].size == list[pos].offset) {
+            list[pos - 1].size += list[pos].size;
+            list.erase(list.begin() + pos);
+        }
+    }
 
     void init(int device) {
         std::lock_guard<std::mutex> lock(mtx);
@@ -1006,6 +1060,7 @@ struct ggml_cuda_static_scratch_pool {
             return;
         }
         init_done = true;
+        dev_id = device;
         const char * env = getenv("GGML_CUDA_STATIC_SCRATCH_MB");
         const long long mb = env ? atoll(env) : 1024;
         if (mb <= 0) {
@@ -1030,59 +1085,75 @@ struct ggml_cuda_static_scratch_pool {
         }
         const size_t aligned = 256 * ((size + 255) / 256);
         std::lock_guard<std::mutex> lock(mtx);
-        size_t best_idx = free_list.size();
-        size_t best_diff = SIZE_MAX;
-        for (size_t i = 0; i < free_list.size(); ++i) {
-            if (free_list[i].size >= aligned) {
-                const size_t diff = free_list[i].size - aligned;
-                if (diff < best_diff) {
-                    best_diff = diff;
-                    best_idx = i;
-                    if (diff == 0) {
-                        break;
-                    }
-                }
+        if (void * p = alloc_from_list(base, free_list, aligned, actual_size)) {
+            return p;
+        }
+        for (auto & r : tail_regions) {
+            if (void * p = alloc_from_list(r.base, r.free_list, aligned, actual_size)) {
+                return p;
             }
         }
-        if (best_idx == free_list.size()) {
-            return nullptr;
+        size_t tail_bytes = 0;
+        if (void * tail_ptr = ggml_cuda_slab_borrow_tail(dev_id, aligned, &tail_bytes)) {
+            tail_region r;
+            r.base = tail_ptr;
+            r.size = tail_bytes;
+            r.free_list.push_back({0, tail_bytes});
+            borrowed_bytes += tail_bytes;
+            if (borrowed_bytes > borrowed_peak) {
+                borrowed_peak = borrowed_bytes;
+            }
+            tail_regions.push_back(std::move(r));
+            return alloc_from_list(tail_regions.back().base, tail_regions.back().free_list, aligned, actual_size);
         }
-        const size_t off = free_list[best_idx].offset;
-        if (free_list[best_idx].size == aligned) {
-            free_list.erase(free_list.begin() + best_idx);
-        } else {
-            free_list[best_idx].offset += aligned;
-            free_list[best_idx].size   -= aligned;
-        }
-        *actual_size = aligned;
-        return static_cast<char *>(base) + off;
+        return nullptr;
     }
 
     bool free_if_owned(void * ptr, size_t size) {
-        if (!base || ptr < base || ptr >= static_cast<char *>(base) + total_size) {
+        if (!base) {
             return false;
         }
-        const size_t off = static_cast<const char *>(ptr) - static_cast<const char *>(base);
         const size_t aligned = 256 * ((size + 255) / 256);
         std::lock_guard<std::mutex> lock(mtx);
-        size_t pos = 0;
-        while (pos < free_list.size() && free_list[pos].offset < off) {
-            ++pos;
+        if (ptr >= base && ptr < static_cast<char *>(base) + total_size) {
+            const size_t off = static_cast<const char *>(ptr) - static_cast<const char *>(base);
+            free_to_list(free_list, off, aligned);
+            return true;
         }
-        free_list.insert(free_list.begin() + pos, {off, aligned});
-        if (pos + 1 < free_list.size() && free_list[pos].offset + free_list[pos].size == free_list[pos + 1].offset) {
-            free_list[pos].size += free_list[pos + 1].size;
-            free_list.erase(free_list.begin() + pos + 1);
+        for (auto & r : tail_regions) {
+            if (ptr >= r.base && ptr < static_cast<char *>(r.base) + r.size) {
+                const size_t off = static_cast<const char *>(ptr) - static_cast<const char *>(r.base);
+                free_to_list(r.free_list, off, aligned);
+                return true;
+            }
         }
-        if (pos > 0 && free_list[pos - 1].offset + free_list[pos - 1].size == free_list[pos].offset) {
-            free_list[pos - 1].size += free_list[pos].size;
-            free_list.erase(free_list.begin() + pos);
+        return false;
+    }
+
+    void reclaim_tail(int device) {
+        std::lock_guard<std::mutex> lock(mtx);
+        if (!tail_regions.empty()) {
+            for (const auto & r : tail_regions) {
+                ggml_cuda_slab_return_tail(device, r.base, r.size);
+                borrowed_bytes -= r.size;
+            }
+            tail_regions.clear();
+            GGML_LOG_INFO(GGML_CUDA_NAME " static scratch[%d]: reclaimed prefill tail (peak=%.2f MiB, balance=%zu)\n",
+                          device, (double) borrowed_peak / (1024.0 * 1024.0), borrowed_bytes);
+            borrowed_peak = 0;
         }
-        return true;
+        GGML_ASSERT(borrowed_bytes == 0);
     }
 };
 
 static ggml_cuda_static_scratch_pool g_static_scratch[GGML_CUDA_MAX_DEVICES];
+
+size_t ggml_cuda_static_scratch_bytes(int device) {
+    if (device < 0 || device >= GGML_CUDA_MAX_DEVICES) {
+        return 0;
+    }
+    return g_static_scratch[device].total_size;
+}
 
 struct ggml_cuda_pool_leg : public ggml_cuda_pool {
     static const int MAX_BUFFERS = 256;
@@ -12643,6 +12714,7 @@ static void ggml_backend_cuda_device_moe_cache_forget(ggml_backend_dev_t dev) {
 static void reclaim_post_prefill(int device) {
     if (device >= 0 && device < GGML_CUDA_MAX_DEVICES) {
         g_static_scratch[device].init(device);
+        g_static_scratch[device].reclaim_tail(device);
     }
     (void) moe_cache_rearm();
 }
