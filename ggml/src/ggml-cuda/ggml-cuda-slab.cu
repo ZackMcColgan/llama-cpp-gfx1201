@@ -263,6 +263,7 @@ struct ggml_cuda_slab {
     // present"), it does not return an error, so every cross-device copy asks `ggml_cuda_slab_peer_copy_ok`
     // first and stages through pinned host memory when the grants are incomplete.
     uint32_t                 peer_mask     = 0;
+    size_t                   borrow_floor  = 0; // lowest offset currently borrowed from arena tail (0 = none)
     std::map<size_t, size_t> arena_free;        // arena free runs: offset -> size (chunk-aligned)
 };
 
@@ -1179,7 +1180,9 @@ static bool ggml_cuda_slab_init_locked(int device, ggml_cuda_slab & s, size_t wo
     size_t reserve_for_init = 0;
     if (dxgi_active) {
         const char * env_res = getenv("GGML_CUDA_SLAB_RESERVE_MIB");
-        reserve_for_init = env_res != NULL ? ((size_t) atoll(env_res) << 20) : g_slab_aux_reserve_bytes;
+        // Reserve draft aux plus runtime/hipBLAS headroom loaded after SLAB_INIT.
+        const size_t runtime_headroom = 6 * s.chunk;
+        reserve_for_init = env_res != NULL ? ((size_t) atoll(env_res) << 20) : (g_slab_aux_reserve_bytes + runtime_headroom);
     } else {
         avail = free_b;
         reserve_for_init = ggml_cuda_slab_reserve_bytes(total_b);
@@ -1187,7 +1190,9 @@ static bool ggml_cuda_slab_init_locked(int device, ggml_cuda_slab & s, size_t wo
     }
     const size_t eff_free = avail > reserve_for_init ? avail - reserve_for_init : 0;
     const size_t want = (eff_free / s.chunk) * s.chunk;
-    const size_t w    = s.chunk;
+    // Reserve initial decode compute floor so alloc_all_locked matches post-reclaim arena capacity.
+    const size_t w_work = work_min > 0 ? ggml_cuda_slab_up(work_min, s.chunk) : s.chunk;
+    const size_t w      = std::max(s.chunk, std::min(w_work, (size_t) 12 * s.chunk));
     const size_t min_arena = ggml_cuda_slab_min_arena_bytes();
     const size_t need = w + min_arena;
     if (want < need) {
@@ -1246,6 +1251,7 @@ static bool ggml_cuda_slab_init_locked(int device, ggml_cuda_slab & s, size_t wo
     s.stage_slots   = ggml_backend_cuda_context::h2d_stage_slots();
     s.scratch_off   = 0;
     s.scratch_size  = 0;
+    s.borrow_floor  = 0;
     g_slab_scratch_ptr[device].store(nullptr, std::memory_order_relaxed);
     g_slab_scratch_bytes[device].store(0, std::memory_order_relaxed);
     size_t scratch_bytes = 0;
@@ -1770,6 +1776,13 @@ void * ggml_cuda_slab_work_alloc(int device, size_t need) {
                           (double) s.scratch_off / (1ull << 30));
             return nullptr;
         }
+        if (s.borrow_floor > 0 && target > s.borrow_floor) {
+            GGML_LOG_WARN("%s: device %d: work request %.2f MiB (target %.2f GiB) collides with borrowed "
+                          "tail at %.2f GiB; falling back to cudaMalloc\n",
+                          __func__, device, (double) need / (1ull << 20), (double) target / (1ull << 30),
+                          (double) s.borrow_floor / (1ull << 30));
+            return nullptr;
+        }
         if (target <= s.boundary) {
             // Shrink to the live need so the slack goes back to the arena (the decode layout should not hold
             // the wide region).  Safe while a view is live: the target never goes below the floor.
@@ -2146,7 +2159,13 @@ void * ggml_cuda_slab_wide_aux_alloc(int device, size_t size, size_t * gen_out) 
         const size_t target  = ggml_cuda_slab_up(aux_end + want, s.chunk);
         // Never grow past the MAPPED region (the arena's top): the slab's VA may carry spare unmapped
         // space above `mapped`, and a kernel writing there would fault.
-        const size_t aux_limit = std::min(ggml_cuda_slab_arena_limit(s), s.mapped);
+        size_t aux_limit = std::min(ggml_cuda_slab_arena_limit(s), s.mapped);
+        if (s.scratch_size > 0 && s.scratch_off < aux_limit) {
+            aux_limit = s.scratch_off;
+        }
+        if (s.borrow_floor > 0 && s.borrow_floor < aux_limit) {
+            aux_limit = s.borrow_floor;
+        }
         if (ggml_cuda_slab_stats_on()) {
             GGML_LOG_WARN("SLAB_WIDE_AUX dev=%d req=%.1f MiB want=%.1f MiB off=%.1f MiB aux=%.1f MiB "
                           "target=%.1f MiB boundary=%.1f MiB limit=%.1f MiB armed=%d\n",
@@ -2428,31 +2447,89 @@ void * ggml_cuda_slab_borrow_tail(int device, size_t bytes, size_t * actual_byte
     if (device < 0 || device >= GGML_CUDA_MAX_DEVICES || bytes == 0) {
         return nullptr;
     }
+    size_t lo = 0, hi = 0, need = 0;
+    CUdeviceptr base = 0;
+    {
+        std::lock_guard<std::mutex> lock(g_slab_mutex);
+        ggml_cuda_slab & s = g_slabs[device];
+        if (!s.inited || s.declined || s.cache_unusable || s.chunk == 0) {
+            return nullptr;
+        }
+        need = ggml_cuda_slab_up(bytes, s.chunk);
+        auto best = s.arena_free.end();
+        for (auto it = s.arena_free.begin(); it != s.arena_free.end(); ++it) {
+            if (it->second >= need) {
+                best = it; // pick highest offset (arena tail)
+            }
+        }
+        if (best != s.arena_free.end()) {
+            const size_t off = best->first + best->second - need;
+            if (best->second == need) {
+                s.arena_free.erase(best);
+            } else {
+                best->second -= need;
+            }
+            if (actual_bytes) {
+                *actual_bytes = need;
+            }
+            return (void *) (uintptr_t) ((char *) s.base + off);
+        }
+        size_t arena_top = std::min(ggml_cuda_slab_arena_limit(s), s.mapped);
+        if (s.scratch_size > 0 && s.scratch_off < arena_top) {
+            arena_top = s.scratch_off;
+        }
+        hi = (s.borrow_floor > 0 && s.borrow_floor < arena_top) ? s.borrow_floor : arena_top;
+        size_t min_lo = s.boundary;
+        if (s.wide_aux_size > 0 && s.wide_aux_off + s.wide_aux_size > min_lo) {
+            min_lo = ggml_cuda_slab_up(s.wide_aux_off + s.wide_aux_size, s.chunk);
+        }
+        if (hi < min_lo || hi - min_lo < need) {
+            return nullptr;
+        }
+        lo   = hi - need;
+        base = s.base;
+    }
+    // Evict arena tables in [lo, hi) outside g_slab_mutex (eviction calls arena_free).
+    moe_cache_evict_slab_range(device, (void *) (uintptr_t) ((char *) base + lo),
+                               (void *) (uintptr_t) ((char *) base + hi));
     std::lock_guard<std::mutex> lock(g_slab_mutex);
     ggml_cuda_slab & s = g_slabs[device];
-    if (!s.inited || s.declined || s.cache_unusable || s.chunk == 0) {
+    if (!s.inited || s.declined || s.cache_unusable || lo < s.boundary) {
         return nullptr;
     }
-    const size_t need = ggml_cuda_slab_up(bytes, s.chunk);
-    auto best = s.arena_free.end();
-    for (auto it = s.arena_free.begin(); it != s.arena_free.end(); ++it) {
-        if (it->second >= need) {
-            best = it; // pick highest offset (arena tail)
+    size_t arena_top = std::min(ggml_cuda_slab_arena_limit(s), s.mapped);
+    if (s.scratch_size > 0 && s.scratch_off < arena_top) {
+        arena_top = s.scratch_off;
+    }
+    const size_t cur_hi = (s.borrow_floor > 0 && s.borrow_floor < arena_top) ? s.borrow_floor : arena_top;
+    if (cur_hi != hi) {
+        return nullptr;
+    }
+    for (auto it = s.arena_free.begin(); it != s.arena_free.end(); ) {
+        const size_t f_off = it->first;
+        const size_t f_end = f_off + it->second;
+        if (f_end <= lo || f_off >= hi) {
+            ++it;
+        } else if (f_off >= lo && f_end <= hi) {
+            it = s.arena_free.erase(it);
+        } else if (f_off < lo && f_end > hi) {
+            it->second = lo - f_off;
+            s.arena_free[hi] = f_end - hi;
+            ++it;
+        } else if (f_off < lo) {
+            it->second = lo - f_off;
+            ++it;
+        } else {
+            const size_t keep_sz = f_end - hi;
+            it = s.arena_free.erase(it);
+            s.arena_free[hi] = keep_sz;
         }
     }
-    if (best == s.arena_free.end()) {
-        return nullptr;
-    }
-    const size_t off = best->first + best->second - need;
-    if (best->second == need) {
-        s.arena_free.erase(best);
-    } else {
-        best->second -= need;
-    }
+    s.borrow_floor = lo;
     if (actual_bytes) {
         *actual_bytes = need;
     }
-    return (void *) (static_cast<char *>(s.base) + off);
+    return (void *) (uintptr_t) ((char *) s.base + lo);
 }
 
 void ggml_cuda_slab_return_tail(int device, void * ptr, size_t bytes) {
@@ -2476,6 +2553,21 @@ void ggml_cuda_slab_return_tail(int device, void * ptr, size_t bytes) {
         if (prev->first + prev->second == it->first) {
             prev->second += it->second;
             s.arena_free.erase(it);
+            it = prev;
+        }
+    }
+    if (s.borrow_floor > 0) {
+        size_t arena_top = std::min(ggml_cuda_slab_arena_limit(s), s.mapped);
+        if (s.scratch_size > 0 && s.scratch_off < arena_top) {
+            arena_top = s.scratch_off;
+        }
+        if (it->first <= s.borrow_floor && it->first + it->second >= arena_top) {
+            s.borrow_floor = 0;
+        } else if (off == s.borrow_floor) {
+            s.borrow_floor = off + bytes;
+            if (s.borrow_floor >= arena_top) {
+                s.borrow_floor = 0;
+            }
         }
     }
 }

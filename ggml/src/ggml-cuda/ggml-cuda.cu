@@ -1106,6 +1106,9 @@ struct ggml_cuda_static_scratch_pool {
                 return p;
             }
         }
+        if (ggml_cuda_graph_capture_active()) {
+            return nullptr;
+        }
         size_t tail_bytes = 0;
         if (void * tail_ptr = ggml_cuda_slab_borrow_tail(dev_id, aligned, &tail_bytes)) {
             tail_region r;
@@ -1146,16 +1149,25 @@ struct ggml_cuda_static_scratch_pool {
     void reclaim_tail(int device) {
         std::lock_guard<std::mutex> lock(mtx);
         if (!tail_regions.empty()) {
-            for (const auto & r : tail_regions) {
-                ggml_cuda_slab_return_tail(device, r.base, r.size);
-                borrowed_bytes -= r.size;
+            std::vector<tail_region> kept;
+            for (auto it = tail_regions.rbegin(); it != tail_regions.rend(); ++it) {
+                const auto & r = *it;
+                const bool fully_free = r.free_list.size() == 1 && r.free_list[0].offset == 0 && r.free_list[0].size == r.size;
+                if (fully_free) {
+                    ggml_cuda_slab_return_tail(device, r.base, r.size);
+                    borrowed_bytes -= r.size;
+                } else {
+                    kept.push_back(r);
+                }
             }
-            tail_regions.clear();
+            std::reverse(kept.begin(), kept.end());
+            tail_regions = std::move(kept);
             GGML_LOG_INFO(GGML_CUDA_NAME " static scratch[%d]: reclaimed prefill tail (peak=%.2f MiB, balance=%zu)\n",
                           device, (double) borrowed_peak / (1024.0 * 1024.0), borrowed_bytes);
-            borrowed_peak = 0;
+            if (borrowed_bytes == 0) {
+                borrowed_peak = 0;
+            }
         }
-        GGML_ASSERT(borrowed_bytes == 0);
     }
 };
 
