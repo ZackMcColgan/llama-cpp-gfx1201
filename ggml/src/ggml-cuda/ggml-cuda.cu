@@ -8234,9 +8234,60 @@ bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct ggml_tens
         case GGML_OP_MUL_MAT:
             ggml_cuda_mul_mat(ctx, dst->src[0], dst->src[1], dst);
             break;
-        case GGML_OP_MUL_MAT_ID:
+        case GGML_OP_MUL_MAT_ID: {
+            // [AGY_TEST_TOOLING] Move 2 Gate B: synthetic 100%-hit routing + trellis MoE kernel timing
+            static const bool synth_100hit = getenv("AGY_SYNTH_100HIT") != nullptr;
+            static const bool time_moe     = getenv("AGY_TIME_TRELLIS_MOE") != nullptr;
+            if (synth_100hit && dst->src[2] && dst->src[2]->type == GGML_TYPE_I32) {
+                const int64_t n_expert_used = dst->src[2]->ne[0];
+                const int64_t n_tokens      = dst->src[2]->ne[1];
+                std::vector<int32_t> h_ids((size_t) (n_expert_used * n_tokens));
+                for (int64_t t = 0; t < n_tokens; ++t) {
+                    for (int64_t k = 0; k < n_expert_used; ++k) {
+                        h_ids[(size_t) (t * n_expert_used + k)] = (int32_t) k;
+                    }
+                }
+                CUDA_CHECK(cudaMemcpyAsync(dst->src[2]->data, h_ids.data(), h_ids.size() * sizeof(int32_t),
+                                           cudaMemcpyHostToDevice, ctx.stream()));
+            }
+            hipStreamCaptureStatus cap_status = hipStreamCaptureStatusNone;
+            const bool can_time = time_moe && (hipStreamIsCapturing(ctx.stream(), &cap_status) == hipSuccess) && cap_status == hipStreamCaptureStatusNone;
+            cudaEvent_t ev_start = nullptr, ev_stop = nullptr;
+            if (can_time) {
+                CUDA_CHECK(hipEventCreate(&ev_start));
+                CUDA_CHECK(hipEventCreate(&ev_stop));
+                CUDA_CHECK(cudaEventRecord(ev_start, ctx.stream()));
+            }
             ggml_cuda_mul_mat_id(ctx, dst);
-            break;
+            if (can_time) {
+                CUDA_CHECK(cudaEventRecord(ev_stop, ctx.stream()));
+                CUDA_CHECK(cudaEventSynchronize(ev_stop));
+                float ms = 0.0f;
+                CUDA_CHECK(hipEventElapsedTime(&ms, ev_start, ev_stop));
+                CUDA_CHECK(cudaEventDestroy(ev_start));
+                CUDA_CHECK(cudaEventDestroy(ev_stop));
+                static struct {
+                    double b1_ms = 0; int b1_n = 0;
+                    double b4_ms = 0; int b4_n = 0;
+                    double pre_ms = 0; int pre_n = 0; int pre_toks = 0;
+                } stats;
+                const int64_t n_tok = dst->ne[2];
+                if (n_tok == 1) {
+                    stats.b1_ms += ms; stats.b1_n++;
+                } else if (n_tok <= 4) {
+                    stats.b4_ms += ms; stats.b4_n++;
+                } else {
+                    stats.pre_ms += ms; stats.pre_n++; stats.pre_toks += (int) n_tok;
+                }
+                const int total = stats.b1_n + stats.b4_n + stats.pre_n;
+                if (total > 0 && (total % 144 == 0)) { // every 48 layers * 3 projections (gate/up/down)
+                    fprintf(stderr, "[AGY_TIME_TRELLIS_MOE] b1: n=%d avg=%.3f ms/step | b<=4: n=%d avg=%.3f ms/step | prefill: n=%d toks=%d avg=%.3f ms/step\n",
+                            stats.b1_n, stats.b1_n ? (stats.b1_ms / (stats.b1_n / 144.0)) : 0.0,
+                            stats.b4_n, stats.b4_n ? (stats.b4_ms / (stats.b4_n / 144.0)) : 0.0,
+                            stats.pre_n, stats.pre_toks, stats.pre_n ? (stats.pre_ms / (stats.pre_n / 144.0)) : 0.0);
+                }
+            }
+        } break;
         case GGML_OP_OUT_PROD:
             ggml_cuda_out_prod(ctx, dst);
             break;
