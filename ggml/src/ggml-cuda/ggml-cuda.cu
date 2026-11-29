@@ -1062,24 +1062,34 @@ struct ggml_cuda_static_scratch_pool {
         init_done = true;
         dev_id = device;
         const char * env = getenv("GGML_CUDA_STATIC_SCRATCH_MB");
-        const long long mb = env ? atoll(env) : 256;
+        const long long mb = env ? atoll(env) : 128;
         if (mb <= 0) {
             return;
         }
-        const size_t chunk = ggml_cuda_slab_chunk_bytes();
-        const size_t req = (size_t) mb << 20;
-        const size_t aligned = chunk > 0 ? ((req + chunk - 1) / chunk) * chunk : req;
-        const size_t cap = chunk > 0 ? 2 * chunk : aligned;
-        total_size = aligned < cap ? aligned : cap;
-        base = ggml_cuda_slab_work_alloc(device, total_size);
-        if (!base) {
-            GGML_LOG_WARN(GGML_CUDA_NAME " static scratch[%d]: slab work alloc returned null for %zu MiB, falling back to dynamic pool\n",
+        void * slab_ptr = nullptr;
+        size_t slab_bytes = 0;
+        if (ggml_cuda_slab_get_scratch(device, &slab_ptr, &slab_bytes)) {
+            base = slab_ptr;
+            total_size = slab_bytes;
+            free_list.push_back({0, total_size});
+            GGML_LOG_INFO(GGML_CUDA_NAME " static scratch[%d]: %zu MiB (in-slab dedicated) @ %p\n", device, total_size >> 20, base);
+            return;
+        }
+        if (ggml_cuda_slab_enabled()) {
+            GGML_LOG_WARN(GGML_CUDA_NAME " static scratch[%d]: slab has no dedicated scratch slice, falling back to dynamic pool\n", device);
+            return;
+        }
+        total_size = (size_t) mb << 20;
+        if (cudaMalloc(&base, total_size) != cudaSuccess) {
+            (void) cudaGetLastError();
+            GGML_LOG_WARN(GGML_CUDA_NAME " static scratch[%d]: cudaMalloc failed for %zu MiB, falling back to dynamic pool\n",
                           device, total_size >> 20);
+            base = nullptr;
             total_size = 0;
             return;
         }
         free_list.push_back({0, total_size});
-        GGML_LOG_INFO(GGML_CUDA_NAME " static scratch[%d]: %zu MiB (in-slab) @ %p\n", device, total_size >> 20, base);
+        GGML_LOG_INFO(GGML_CUDA_NAME " static scratch[%d]: %zu MiB (standalone) @ %p\n", device, total_size >> 20, base);
     }
 
     void * alloc(size_t size, size_t * actual_size) {

@@ -148,6 +148,8 @@ struct ggml_cuda_slab {
                                                 //  would waste up to chunk-1 bytes per table: ~9 GiB over
                                                 //  288 tables, which made most tables fail to allocate)
     size_t                   boundary = 0;      // work = [0, boundary), arena = [boundary, size)
+    size_t                   scratch_off  = 0;  // dedicated non-aliasing in-slab static scratch offset
+    size_t                   scratch_size = 0;  // dedicated non-aliasing in-slab static scratch size
     // wip/flash-next-prefill (narrow -> cushion -> stage -> wide -> arena): the work region is split so the
     // always-resident NARROW (decode/verify) compute view owns [0, `narrow_floor`), the H2D staging transport
     // owns [`transport_base`, `transport_base + stage_region`), and the transient WIDE (prefill) compute view
@@ -266,6 +268,22 @@ struct ggml_cuda_slab {
 
 static std::mutex    g_slab_mutex;
 static ggml_cuda_slab g_slabs[GGML_CUDA_MAX_DEVICES];
+static std::atomic<void *> g_slab_scratch_ptr[GGML_CUDA_MAX_DEVICES];
+static std::atomic<size_t> g_slab_scratch_bytes[GGML_CUDA_MAX_DEVICES];
+
+bool ggml_cuda_slab_get_scratch(int device, void ** out_ptr, size_t * out_bytes) {
+    if (device < 0 || device >= GGML_CUDA_MAX_DEVICES || !out_ptr || !out_bytes) {
+        return false;
+    }
+    void * ptr = g_slab_scratch_ptr[device].load(std::memory_order_acquire);
+    size_t sz  = g_slab_scratch_bytes[device].load(std::memory_order_relaxed);
+    if (!ptr || sz == 0) {
+        return false;
+    }
+    *out_ptr   = ptr;
+    *out_bytes = sz;
+    return true;
+}
 
 // The slab exists for ONE reason: to let a wide prefill's work region and the MoE expert-cache arena
 // coexist on a driver that will not coalesce.  With no arena to arbitrate (a dense model, or `-ncmoe 0`)
@@ -1226,20 +1244,44 @@ static bool ggml_cuda_slab_init_locked(int device, ggml_cuda_slab & s, size_t wo
     s.wide_aux_denied_n    = 0;
     s.wide_aux_race_n      = 0;
     s.stage_slots   = ggml_backend_cuda_context::h2d_stage_slots();
+    s.scratch_off   = 0;
+    s.scratch_size  = 0;
+    g_slab_scratch_ptr[device].store(nullptr, std::memory_order_relaxed);
+    g_slab_scratch_bytes[device].store(0, std::memory_order_relaxed);
+    size_t scratch_bytes = 0;
+    {
+        const char * env_sc = getenv("GGML_CUDA_STATIC_SCRATCH_MB");
+        const long long sc_mb = env_sc ? atoll(env_sc) : 128;
+        if (sc_mb > 0) {
+            const size_t sc_req = ggml_cuda_slab_up((size_t) sc_mb << 20, s.chunk);
+            const size_t sc_cap = 2 * s.chunk;
+            const size_t sc_want = sc_req < sc_cap ? sc_req : sc_cap;
+            if (s.mapped > w + min_arena + sc_want) {
+                scratch_bytes = sc_want;
+                s.scratch_off  = s.mapped - scratch_bytes;
+                s.scratch_size = scratch_bytes;
+                g_slab_scratch_bytes[device].store(scratch_bytes, std::memory_order_relaxed);
+                g_slab_scratch_ptr[device].store(
+                    (void *) (uintptr_t) ((char *) s.base + s.scratch_off),
+                    std::memory_order_release);
+            }
+        }
+    }
     s.arena_free.clear();
-    s.arena_free[w] = s.mapped - w;
+    s.arena_free[w] = s.mapped - w - scratch_bytes;
     s.inited = true;
     // TEMP diagnostic (wip/moe-verify-fusions): the full layout accounting.
     GGML_LOG_WARN("SLAB_INIT dev=%d dxgi_budget=%.1f MiB dxgi_usage=%.1f MiB target=%.1f MiB "
                   "free_cuda=%.1f MiB margin=%.1f MiB aux=%.1f MiB want=%.1f MiB w=%.1f MiB "
-                  "stage=%.1f MiB mapped=%.1f MiB arena=%.1f MiB chunk=%.1f MiB\n",
+                  "stage=%.1f MiB scratch=%.1f MiB mapped=%.1f MiB arena=%.1f MiB chunk=%.1f MiB\n",
                   device,
                   (double) dxgi_budget / (1024 * 1024), (double) dxgi_usage / (1024 * 1024),
                   (double) dxgi_target / (1024 * 1024), (double) free_b / (1024 * 1024),
                   (double) dxgi_margin / (1024 * 1024), (double) g_slab_aux_reserve_bytes / (1024 * 1024),
                   (double) want / (1024 * 1024), (double) w / (1024 * 1024),
-                  (double) stage / (1024 * 1024), (double) s.mapped / (1024 * 1024),
-                  (double) (s.mapped - w) / (1024 * 1024), (double) s.chunk / (1024 * 1024));
+                  (double) stage / (1024 * 1024), (double) scratch_bytes / (1024 * 1024),
+                  (double) s.mapped / (1024 * 1024),
+                  (double) (s.mapped - w - scratch_bytes) / (1024 * 1024), (double) s.chunk / (1024 * 1024));
     GGML_LOG_WARN("%s: device %d: slab %.2f GiB (chunk %.1f MiB): work %.2f GiB + arena %.2f GiB "
                   "(%.2f GiB reserve, %.2f GiB VA spare for `ggml_cuda_slab_extend`; transport region %s)\n",
                   __func__, device, (double) s.mapped / (1ull << 30), (double) s.chunk / (1024 * 1024),
@@ -1719,6 +1761,13 @@ void * ggml_cuda_slab_work_alloc(int device, size_t need) {
                           "pinned narrow-2 region at %.2f GiB; falling back to cudaMalloc\n",
                           __func__, device, (double) need / (1ull << 20), (double) target / (1ull << 30),
                           (double) s.narrow2_off / (1ull << 30));
+            return nullptr;
+        }
+        if (s.scratch_size > 0 && target > s.scratch_off) {
+            GGML_LOG_WARN("%s: device %d: work request %.2f MiB (target %.2f GiB) collides with dedicated "
+                          "scratch at %.2f GiB; falling back to cudaMalloc\n",
+                          __func__, device, (double) need / (1ull << 20), (double) target / (1ull << 30),
+                          (double) s.scratch_off / (1ull << 30));
             return nullptr;
         }
         if (target <= s.boundary) {

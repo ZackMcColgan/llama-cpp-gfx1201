@@ -73,6 +73,7 @@ size_t ggml_cuda_slab_arena_unit  (int device);
 // Base of the work region for a `need`-byte compute buffer, moving the boundary up (evicting the arena
 // tables in the taken chunks) if required.  nullptr when the slab cannot be created or has no room.
 void * ggml_cuda_slab_work_alloc(int device, size_t need);
+bool   ggml_cuda_slab_get_scratch(int device, void ** out_ptr, size_t * out_bytes);
 void * ggml_cuda_slab_borrow_tail(int device, size_t bytes, size_t * actual_bytes);
 void   ggml_cuda_slab_return_tail(int device, void * ptr, size_t bytes);
 // A work-region view was dropped; the next, smaller work need may shrink the boundary and hand the slack
