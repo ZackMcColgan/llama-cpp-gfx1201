@@ -17,6 +17,13 @@
 #include <set>
 #include <vector>
 
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <dxgi1_4.h>
+#endif
+
 // Map physical into an already-reserved VA range.  No slab lock (no shared state).
 //
 // NOTE: the range is mapped as ONE mapping.  ROCm rejects `hipMemUnmap` of a SUB-range (measured:
@@ -630,7 +637,7 @@ static size_t ggml_cuda_slab_min_arena_bytes() {
     static size_t mib = SIZE_MAX;
     if (mib == SIZE_MAX) {
         const char * env = getenv("GGML_CUDA_SLAB_MIN_ARENA_MIB");
-        mib = env != NULL ? (size_t) atoll(env) : 2048;
+        mib = env != NULL ? (size_t) atoll(env) : (2 * ggml_cuda_slab_chunk_bytes()) / (1024 * 1024);
     }
     return mib * 1024 * 1024;
 }
@@ -946,14 +953,85 @@ size_t ggml_cuda_slab_arena_total(int device) {
 // This is the design's second (and last) HIP touch: the extension maps a NEW range above everything in
 // use, so it moves no address -- the work region and every arena table keep theirs -- and nothing needs
 // unmapping, which is what ROCm cannot do at sub-range granularity.
+bool ggml_cuda_slab_dxgi_avail_bytes(
+    int device, size_t total_b, size_t chunk,
+    uint64_t * out_budget, uint64_t * out_usage, uint64_t * out_target,
+    size_t * out_dxgi_margin, size_t * out_phys_headroom, size_t * out_avail) {
+    (void) device;
+#ifdef _WIN32
+    HMODULE hDxgi = LoadLibraryA("dxgi.dll");
+    if (!hDxgi) {
+        return false;
+    }
+    typedef HRESULT (WINAPI * PFN_CreateDXGIFactory1)(REFIID, void **);
+    auto pCreate = reinterpret_cast<PFN_CreateDXGIFactory1>(GetProcAddress(hDxgi, "CreateDXGIFactory1"));
+    bool ok = false;
+    uint64_t budget = 0, usage = 0;
+    if (pCreate) {
+        IDXGIFactory4 * pFactory = nullptr;
+        if (SUCCEEDED(pCreate(__uuidof(IDXGIFactory4), reinterpret_cast<void **>(&pFactory))) && pFactory) {
+            IDXGIAdapter1 * pAdapter = nullptr;
+            if (SUCCEEDED(pFactory->EnumAdapters1(0, &pAdapter)) && pAdapter) {
+                IDXGIAdapter3 * pAdapter3 = nullptr;
+                if (SUCCEEDED(pAdapter->QueryInterface(__uuidof(IDXGIAdapter3), reinterpret_cast<void **>(&pAdapter3))) && pAdapter3) {
+                    DXGI_QUERY_VIDEO_MEMORY_INFO vmi = {};
+                    if (SUCCEEDED(pAdapter3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &vmi))) {
+                        budget = vmi.Budget;
+                        usage  = vmi.CurrentUsage;
+                        ok = true;
+                    }
+                    pAdapter3->Release();
+                }
+                pAdapter->Release();
+            }
+            pFactory->Release();
+        }
+    }
+    FreeLibrary(hDxgi);
+    if (!ok) {
+        return false;
+    }
+    const size_t dxgi_margin   = std::max<size_t>(2 * chunk, ggml_cuda_slab_up(total_b / 32, chunk));
+    const size_t phys_headroom = std::max<size_t>(5 * chunk, ((total_b * 8 / 100) / chunk) * chunk);
+    const uint64_t budget_minus_margin = budget > dxgi_margin ? budget - dxgi_margin : 0;
+    const uint64_t phys_cap            = total_b > phys_headroom ? (uint64_t) (total_b - phys_headroom) : 0;
+    const uint64_t target              = std::min(budget_minus_margin, phys_cap);
+    const size_t   avail               = target > usage ? (size_t) (target - usage) : 0;
+    if (out_budget)        *out_budget        = budget;
+    if (out_usage)         *out_usage         = usage;
+    if (out_target)        *out_target        = target;
+    if (out_dxgi_margin)   *out_dxgi_margin   = dxgi_margin;
+    if (out_phys_headroom) *out_phys_headroom = phys_headroom;
+    if (out_avail)         *out_avail         = avail;
+    return true;
+#else
+    (void) total_b; (void) chunk;
+    (void) out_budget; (void) out_usage; (void) out_target;
+    (void) out_dxgi_margin; (void) out_phys_headroom; (void) out_avail;
+    return false;
+#endif
+}
+
+size_t ggml_cuda_slab_arena_available(int device) {
+    if (device < 0 || device >= GGML_CUDA_MAX_DEVICES) {
+        return 0;
+    }
+    std::lock_guard<std::mutex> lock(g_slab_mutex);
+    const ggml_cuda_slab & s = g_slabs[device];
+    if (!s.inited || s.declined) {
+        return 0;
+    }
+    size_t total = 0;
+    for (const auto & kv : s.arena_free) {
+        total += kv.second;
+    }
+    return total;
+}
+
 bool ggml_cuda_slab_extend(int device) {
     std::lock_guard<std::mutex> lock(g_slab_mutex);
     ggml_cuda_slab & s = g_slabs[device];
     if (!s.inited) {
-        return false;
-    }
-    const size_t headroom = ggml_cuda_slab_headroom_bytes();
-    if (headroom == 0) {
         return false;
     }
     ggml_cuda_set_device(device);
@@ -962,13 +1040,25 @@ bool ggml_cuda_slab_extend(int device) {
         (void) cudaGetLastError();
         return false;
     }
-    if (free_b <= headroom + s.chunk) {
+    uint64_t dxgi_budget = 0, dxgi_usage = 0, dxgi_target = 0;
+    size_t dxgi_margin = 0, phys_headroom = 0, dxgi_avail = 0;
+    const bool dxgi_active = ggml_cuda_slab_dxgi_avail_bytes(
+        device, total_b, s.chunk, &dxgi_budget, &dxgi_usage, &dxgi_target,
+        &dxgi_margin, &phys_headroom, &dxgi_avail);
+    size_t avail_for_extend = 0;
+    if (dxgi_active) {
+        avail_for_extend = dxgi_avail > g_slab_aux_reserve_bytes ? dxgi_avail - g_slab_aux_reserve_bytes : 0;
+    } else {
+        const size_t headroom = ggml_cuda_slab_headroom_bytes();
+        if (headroom == 0 || free_b <= headroom + s.chunk) {
+            return false;
+        }
+        avail_for_extend = free_b - headroom;
+    }
+    if (avail_for_extend < s.chunk) {
         return false;
     }
-    // `free_b` is what is free OUTSIDE the slab, so the gain is a DELTA: map that much MORE VA, bounded by
-    // what the creation reservation left spare.  (Treating it as a total extent would compare a few GiB of
-    // free VRAM against a 20+ GiB `mapped` and never fire.)
-    size_t add = (free_b - headroom) / s.chunk * s.chunk;
+    size_t add = (avail_for_extend / s.chunk) * s.chunk;
     // wip/moe-verify-fusions: never map into a pinned narrow-2 region -- the VA left for the arena.
     const size_t lim = ggml_cuda_slab_arena_limit(s);
     if (s.mapped >= lim) {
@@ -1024,6 +1114,7 @@ void ggml_cuda_slab_extend_all() {
     if (!ggml_cuda_slab_enabled()) {
         return;
     }
+    g_slab_aux_reserve_bytes = 0;
     for (int d = 0; d < GGML_CUDA_MAX_DEVICES; d++) {
         ggml_cuda_slab_extend(d);
     }
@@ -1062,61 +1153,52 @@ static bool ggml_cuda_slab_init_locked(int device, ggml_cuda_slab & s, size_t wo
         s.decline_reason = "cudaMemGetInfo failed";
         return false;
     }
-    const size_t reserve = ggml_cuda_slab_reserve_bytes(total_b);
-    if (free_b <= reserve + 2 * s.chunk) {
+    uint64_t dxgi_budget = 0, dxgi_usage = 0, dxgi_target = 0;
+    size_t dxgi_margin = 0, phys_headroom = 0, avail = 0;
+    const bool dxgi_active = ggml_cuda_slab_dxgi_avail_bytes(
+        device, total_b, s.chunk, &dxgi_budget, &dxgi_usage, &dxgi_target,
+        &dxgi_margin, &phys_headroom, &avail);
+    size_t reserve_for_init = 0;
+    if (dxgi_active) {
+        const char * env_res = getenv("GGML_CUDA_SLAB_RESERVE_MIB");
+        reserve_for_init = env_res != NULL ? ((size_t) atoll(env_res) << 20) : g_slab_aux_reserve_bytes;
+    } else {
+        avail = free_b;
+        reserve_for_init = ggml_cuda_slab_reserve_bytes(total_b);
+        phys_headroom = ggml_cuda_slab_headroom_bytes();
+    }
+    const size_t eff_free = avail > reserve_for_init ? avail - reserve_for_init : 0;
+    const size_t want = (eff_free / s.chunk) * s.chunk;
+    const size_t w    = s.chunk;
+    const size_t min_arena = ggml_cuda_slab_min_arena_bytes();
+    const size_t need = w + min_arena;
+    if (want < need) {
+        s.cache_unusable = true;
         s.declined       = true;
-        s.decline_reason = "there is not enough free VRAM for the slab reserve plus two chunks";
+        s.decline_reason = "there is not enough room for the work region plus the minimum expert-cache arena";
+        GGML_LOG_ERROR("SLAB_DECLINE dev=%d dxgi_budget=%.1f MiB dxgi_usage=%.1f MiB target=%.1f MiB "
+                       "free_cuda=%.1f MiB aux=%.1f MiB reserve=%.1f MiB want=%.1f MiB need=%.1f MiB\n",
+                       device, (double) dxgi_budget / (1024 * 1024), (double) dxgi_usage / (1024 * 1024),
+                       (double) dxgi_target / (1024 * 1024), (double) free_b / (1024 * 1024),
+                       (double) g_slab_aux_reserve_bytes / (1024 * 1024), (double) reserve_for_init / (1024 * 1024),
+                       (double) want / (1024 * 1024), (double) need / (1024 * 1024));
         return false;
     }
-    const size_t want = (free_b - reserve) / s.chunk * s.chunk;   // (W + A), chunk-aligned
-    const size_t static_scratch = ggml_cuda_static_scratch_bytes(device);
-    const size_t w    = static_scratch > 0 ? s.chunk : ggml_cuda_slab_up(work_min, s.chunk);
-    if (w == 0 || w + s.chunk > want) {
-        s.declined       = true;
-        s.decline_reason = "the estimated work buffer does not fit after the reserve";
-        return false;
+    const size_t warn_arena = 8 * s.chunk;
+    if (want - w < warn_arena) {
+        GGML_LOG_WARN("SLAB_WARN dev=%d initial arena=%.1f MiB is below 8 chunks (%.1f MiB); "
+                      "will rely on ggml_cuda_slab_extend\n",
+                      device, (double) (want - w) / (1024 * 1024), (double) warn_arena / (1024 * 1024));
     }
-    // HARD MINIMUM (see `ggml_cuda_slab_min_arena_bytes`): the work estimate plus a usable cache floor.
-    // Report it and decline the slab -- `cache_unusable` then makes the expert cache stream from the host
-    // instead of building an arena that a wide prefill would have to evict wholesale (the r21 abort).
-    // wip/flash-next-prefill: the stage region sits ABOVE the narrow floor and its size only needs to be
-    // reserved against the arena budget (it is work space while the wide view is reserved).
     size_t stage = g_slab_stage_region_bytes;
     if (stage > 0) {
         stage = ggml_cuda_slab_up(stage, s.chunk);
-        if (stage + s.chunk > want) {
-            stage = 0;   // no room for a meaningful region: leave the staging path a cudaMalloc slot
+        if (want < w + min_arena + stage) {
+            stage = 0;
         }
     }
-    const size_t min_arena = ggml_cuda_slab_min_arena_bytes();
-    if (want < w + min_arena + stage) {
-        s.cache_unusable = true;
-        // TODO #96: name every knob that can make this fit, not only the reserve.  The reporter in issue
-        // #214 had 3072 MiB available with work 768 + floor 2048 = 2816, i.e. the auto-sized ~1.6 GiB ring
-        // hole was the binding term -- and the message named `GGML_CUDA_SLAB_RESERVE_MIB` alone.
-        GGML_LOG_ERROR("%s: device %d: the movable-boundary slab does NOT fit the MoE expert cache here: "
-                       "it needs the estimated work buffer (%.0f MiB) plus a %.0f MiB cache floor"
-                       "%s (%.0f MiB), but only %.0f MiB is available after the %zu MiB reserve (free %.0f MiB of "
-                       "%.0f MiB total).  Not using the slab; the experts will STREAM from the host (the stock "
-                       "-ncmoe path).  Knobs, largest term first: MOE_EXPERT_CACHE_MIB / "
-                       "GGML_CUDA_SLAB_MIN_ARENA_MIB lower the floor, and GGML_CUDA_SLAB_RESERVE_MIB lowers the "
-                       "reserve if it is larger than the weights/KV need.\n",
-                       __func__, device, (double) w / (1024 * 1024), (double) min_arena / (1024 * 1024),
-                       stage > 0 ? " plus the transport region" : "", (double) stage / (1024 * 1024),
-                       (double) want / (1024 * 1024), ggml_cuda_slab_reserve_mib(total_b),
-                       (double) free_b / (1024 * 1024), (double) total_b / (1024 * 1024));
-        s.declined       = true;
-        s.decline_reason = "there is not enough room for the work region plus the minimum expert-cache arena";
-        return false;
-    }
-    // Reserve VA for the whole slab, but only MAP `want`: the reserve has to be a guess because the
-    // weights do not exist yet, so `ggml_cuda_slab_extend` later maps the part of it the model turned out
-    // not to need (down to `headroom`) and the arena uses it.  A VA reservation holds no physical, so
-    // reserving wide costs nothing and cannot deprive the weights' cudaMalloc of anything.
-    const size_t va = ggml_cuda_slab_headroom_bytes() > 0
-                    ? (free_b - ggml_cuda_slab_headroom_bytes()) / s.chunk * s.chunk
-                    : want;
-    s.size   = va > want ? va : want;
+    const size_t va_cap = total_b > phys_headroom ? ((total_b - phys_headroom) / s.chunk) * s.chunk : want;
+    s.size   = va_cap > want ? va_cap : want;
     s.mapped = want;
     if (cuMemAddressReserve(&s.base, s.size, s.chunk, 0, 0) != cudaSuccess) {
         (void) cudaGetLastError();
@@ -1148,14 +1230,16 @@ static bool ggml_cuda_slab_init_locked(int device, ggml_cuda_slab & s, size_t wo
     s.arena_free[w] = s.mapped - w;
     s.inited = true;
     // TEMP diagnostic (wip/moe-verify-fusions): the full layout accounting.
-    GGML_LOG_WARN("SLAB_INIT dev=%d free=%.2f GiB reserve=%.2f GiB headroom=%.2f GiB aux=%.2f GiB "
-                  "size(VA)=%.2f GiB mapped=%.2f GiB boundary=%.2f GiB va_spare=%.2f GiB chunk=%.1f MiB "
-                  "transport_req=%.2f GiB\n",
-                  device, (double) free_b/(1ull<<30), (double) ggml_cuda_slab_reserve_bytes(total_b)/(1ull<<30),
-                  (double) ggml_cuda_slab_headroom_bytes()/(1ull<<30), (double) g_slab_aux_reserve_bytes/(1ull<<30),
-                  (double) s.size/(1ull<<30), (double) s.mapped/(1ull<<30), (double) s.boundary/(1ull<<30),
-                  (double) (s.size - s.mapped)/(1ull<<30), (double) s.chunk/(1024*1024),
-                  (double) g_slab_stage_region_bytes/(1ull<<30));
+    GGML_LOG_WARN("SLAB_INIT dev=%d dxgi_budget=%.1f MiB dxgi_usage=%.1f MiB target=%.1f MiB "
+                  "free_cuda=%.1f MiB margin=%.1f MiB aux=%.1f MiB want=%.1f MiB w=%.1f MiB "
+                  "stage=%.1f MiB mapped=%.1f MiB arena=%.1f MiB chunk=%.1f MiB\n",
+                  device,
+                  (double) dxgi_budget / (1024 * 1024), (double) dxgi_usage / (1024 * 1024),
+                  (double) dxgi_target / (1024 * 1024), (double) free_b / (1024 * 1024),
+                  (double) dxgi_margin / (1024 * 1024), (double) g_slab_aux_reserve_bytes / (1024 * 1024),
+                  (double) want / (1024 * 1024), (double) w / (1024 * 1024),
+                  (double) stage / (1024 * 1024), (double) s.mapped / (1024 * 1024),
+                  (double) (s.mapped - w) / (1024 * 1024), (double) s.chunk / (1024 * 1024));
     GGML_LOG_WARN("%s: device %d: slab %.2f GiB (chunk %.1f MiB): work %.2f GiB + arena %.2f GiB "
                   "(%.2f GiB reserve, %.2f GiB VA spare for `ggml_cuda_slab_extend`; transport region %s)\n",
                   __func__, device, (double) s.mapped / (1ull << 30), (double) s.chunk / (1024 * 1024),

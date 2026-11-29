@@ -7323,37 +7323,41 @@ void alloc_all_locked() {
                     g_alloc_clamped++;
                 }
             }
-#ifdef _WIN32
             if (g_auto) {
-                uint64_t dxgi_budget = 0, dxgi_usage = 0;
-                if (moe_win32_query_dxgi_vram(&dxgi_budget, &dxgi_usage)) {
-                    static const uint64_t wddm_reserve = []() -> uint64_t {
-                        const char * e = getenv("MOE_WDDM_RESERVE_MIB");
-                        return (e ? (uint64_t) std::max(512, atoi(e)) : 512ULL) * 1024 * 1024;
-                    }();
-                    static const uint64_t hard_clamp = 15000ULL * 1024 * 1024;
-                    const uint64_t dxgi_minus_reserve = dxgi_budget > wddm_reserve ? dxgi_budget - wddm_reserve : 0;
-                    const uint64_t target_usage = std::min(dxgi_minus_reserve, hard_clamp);
-                    const uint64_t max_add = target_usage > dxgi_usage ? target_usage - dxgi_usage : 0;
-                    const size_t dxgi_cap = (size_t) std::min<uint64_t>(budget, max_add);
-                    GGML_LOG_WARN("%s: device %d: WDDM DXGI dedicated budget=%.1f MiB, current_usage=%.1f MiB, "
-                                  "reserve=%.1f MiB -> target_usage=%.1f MiB (max_add=%.1f MiB); "
-                                  "arena cap %.1f MiB -> %.1f MiB\n",
-                                  __func__, d,
-                                  (double) dxgi_budget / (1024 * 1024),
-                                  (double) dxgi_usage / (1024 * 1024),
-                                  (double) wddm_reserve / (1024 * 1024),
-                                  (double) target_usage / (1024 * 1024),
-                                  (double) max_add / (1024 * 1024),
-                                  (double) budget / (1024 * 1024),
-                                  (double) dxgi_cap / (1024 * 1024));
-                    if (dxgi_cap < budget) {
-                        budget = dxgi_cap;
+                if (ggml_cuda_slab_active(d)) {
+                    const size_t slab_avail = ggml_cuda_slab_arena_available(d);
+                    GGML_LOG_WARN("%s: device %d: slab-backed cache budget=%.1f MiB (slab_arena_available=%.1f MiB)\n",
+                                  __func__, d, (double) std::min(budget, slab_avail) / (1024 * 1024),
+                                  (double) slab_avail / (1024 * 1024));
+                    if (slab_avail < budget) {
+                        budget = slab_avail;
                         g_alloc_clamped++;
+                    }
+                } else {
+                    uint64_t dxgi_budget = 0, dxgi_usage = 0, target_usage = 0;
+                    size_t dxgi_margin = 0, phys_headroom = 0, max_add = 0;
+                    if (ggml_cuda_slab_dxgi_avail_bytes(d, total_b, ggml_cuda_slab_chunk_bytes(),
+                                                        &dxgi_budget, &dxgi_usage, &target_usage,
+                                                        &dxgi_margin, &phys_headroom, &max_add)) {
+                        const size_t dxgi_cap = std::min<size_t>(budget, max_add);
+                        GGML_LOG_WARN("%s: device %d: WDDM DXGI dedicated budget=%.1f MiB, current_usage=%.1f MiB, "
+                                      "margin=%.1f MiB -> target_usage=%.1f MiB (max_add=%.1f MiB); "
+                                      "arena cap %.1f MiB -> %.1f MiB\n",
+                                      __func__, d,
+                                      (double) dxgi_budget / (1024 * 1024),
+                                      (double) dxgi_usage / (1024 * 1024),
+                                      (double) dxgi_margin / (1024 * 1024),
+                                      (double) target_usage / (1024 * 1024),
+                                      (double) max_add / (1024 * 1024),
+                                      (double) budget / (1024 * 1024),
+                                      (double) dxgi_cap / (1024 * 1024));
+                        if (dxgi_cap < budget) {
+                            budget = dxgi_cap;
+                            g_alloc_clamped++;
+                        }
                     }
                 }
             }
-#endif
         }
         int slots = dev_one_bytes[d] > 0 ? (int) (budget / (size_t) dev_one_bytes[d]) : 0;
         if (slots < 0) {

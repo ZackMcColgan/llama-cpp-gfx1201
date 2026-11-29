@@ -26,6 +26,11 @@ bool   ggml_cuda_slab_configured();
 // Is the slab live on THIS device?  (The gate can be on while a device failed to create one.)  Used to
 // keep the generic OOM path from churning the arena, which cannot help under the slab.
 bool   ggml_cuda_slab_active    (int device);
+size_t ggml_cuda_slab_arena_available(int device);
+bool   ggml_cuda_slab_dxgi_avail_bytes(
+    int device, size_t total_b, size_t chunk,
+    uint64_t * out_budget, uint64_t * out_usage, uint64_t * out_target,
+    size_t * out_dxgi_margin, size_t * out_phys_headroom, size_t * out_avail);
 // May `[dst, dst+nbytes)` be the destination of a raw cross-device peer copy?  A peer copy into a slab range
 // the driver's grants do not cover FAULTS the GPU instead of returning an error (the grant is best effort:
 // three ~29 GiB slabs leave the peers no free VRAM to build it), and the slab check is process-wide because
@@ -68,7 +73,6 @@ size_t ggml_cuda_slab_arena_unit  (int device);
 // Base of the work region for a `need`-byte compute buffer, moving the boundary up (evicting the arena
 // tables in the taken chunks) if required.  nullptr when the slab cannot be created or has no room.
 void * ggml_cuda_slab_work_alloc(int device, size_t need);
-size_t ggml_cuda_static_scratch_bytes(int device);
 void * ggml_cuda_slab_borrow_tail(int device, size_t bytes, size_t * actual_bytes);
 void   ggml_cuda_slab_return_tail(int device, void * ptr, size_t bytes);
 // A work-region view was dropped; the next, smaller work need may shrink the boundary and hand the slack
@@ -154,6 +158,7 @@ bool   ggml_cuda_slab_compute_enabled();
 void   ggml_cuda_slab_set_compute_narrow2(bool enable);
 void   ggml_cuda_slab_set_compute_plain(bool enable);
 bool   ggml_cuda_slab_compute_plain();
+size_t ggml_cuda_slab_chunk_bytes();
 size_t ggml_cuda_slab_headroom_bytes();
 void   ggml_cuda_slab_set_narrow_floor(int device, size_t bytes);
 void   ggml_cuda_slab_reserve_wide(int device, size_t bytes);
