@@ -103,6 +103,19 @@ static int64_t ple_pread(ple_fd fd, uint8_t * dst, size_t len, int64_t off, std:
 
     // ReadFile takes a DWORD; the reader asks for a row plus a block or two at most
     const DWORD want = (DWORD) std::min<size_t>(len, 1u << 30);
+    static const bool dummy_ple = getenv("AGY_DUMMY_PLE") != nullptr;
+    if (dummy_ple) {
+        static std::vector<uint8_t> dummy_buf(64 * 1024, 0x55);
+        size_t rem = want;
+        char * p = (char *) dst;
+        while (rem > 0) {
+            const size_t n = std::min(rem, dummy_buf.size());
+            memcpy(p, dummy_buf.data(), n);
+            p += n;
+            rem -= n;
+        }
+        return (int64_t) want;
+    }
     DWORD       got  = 0;
     if (!ReadFile(fd, dst, want, NULL, &ov)) {
         const DWORD e = GetLastError();

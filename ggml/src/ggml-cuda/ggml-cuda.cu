@@ -8236,15 +8236,18 @@ bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct ggml_tens
             break;
         case GGML_OP_MUL_MAT_ID: {
             // [AGY_TEST_TOOLING] Move 2 Gate B: synthetic 100%-hit routing + trellis MoE kernel timing
-            static const bool synth_100hit = getenv("AGY_SYNTH_100HIT") != nullptr;
-            static const bool time_moe     = getenv("AGY_TIME_TRELLIS_MOE") != nullptr;
-            if (synth_100hit && dst->src[2] && dst->src[2]->type == GGML_TYPE_I32) {
+            static const bool synth_100hit          = getenv("AGY_SYNTH_100HIT") != nullptr;
+            static const bool synth_100hit_disjoint = getenv("AGY_SYNTH_100HIT_DISJOINT") != nullptr;
+            static const bool time_moe              = getenv("AGY_TIME_TRELLIS_MOE") != nullptr;
+            if ((synth_100hit || synth_100hit_disjoint) && dst->src[2] && dst->src[2]->type == GGML_TYPE_I32) {
                 const int64_t n_expert_used = dst->src[2]->ne[0];
                 const int64_t n_tokens      = dst->src[2]->ne[1];
                 std::vector<int32_t> h_ids((size_t) (n_expert_used * n_tokens));
                 for (int64_t t = 0; t < n_tokens; ++t) {
                     for (int64_t k = 0; k < n_expert_used; ++k) {
-                        h_ids[(size_t) (t * n_expert_used + k)] = (int32_t) k;
+                        h_ids[(size_t) (t * n_expert_used + k)] = synth_100hit_disjoint
+                            ? (int32_t) (t * n_expert_used + k)
+                            : (int32_t) k;
                     }
                 }
                 CUDA_CHECK(cudaMemcpyAsync(dst->src[2]->data, h_ids.data(), h_ids.size() * sizeof(int32_t),

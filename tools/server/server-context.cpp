@@ -46,6 +46,14 @@
 
 constexpr int HTTP_POLLING_SECONDS = 1;
 
+static struct {
+    bool enabled = getenv("AGY_MTP_TIMERS") != nullptr;
+    double draft_ms = 0.0;
+    double verify_ms = 0.0;
+    double accept_ms = 0.0;
+    int cycles = 0;
+} g_agy_mtp;
+
 static common_speculative_output_limits server_output_limits(const common_params & params) {
     if (!params.mmproj.path.empty()) {
         const auto mcaps = mtmd_get_cap_from_file(params.mmproj.path.c_str());
@@ -4574,9 +4582,13 @@ private:
 
         // generate the actual drafts (if any)
         if (!drafting.empty()) {
+            const auto t0 = std::chrono::steady_clock::now();
             queue_tasks.yield_to_queue([&]() {
                 common_speculative_draft(spec.get());
             });
+            if (g_agy_mtp.enabled) {
+                g_agy_mtp.draft_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            }
         }
 
         // make checkpoints if needed
@@ -5539,9 +5551,13 @@ private:
         //       ref: https://github.com/ggml-org/llama.cpp/pull/22728#issuecomment-4400925384
         if (spec) {
             bool ok = true;
+            const auto t0 = std::chrono::steady_clock::now();
             queue_tasks.yield_to_queue([&]() {
                 ok = common_speculative_process(spec.get(), batch.view);
             });
+            if (g_agy_mtp.enabled) {
+                g_agy_mtp.verify_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            }
 
             if (!ok) {
                 SRV_ERR("%s", "failed to process speculative batch\n");
@@ -5809,7 +5825,16 @@ private:
                     SLT_INF(slot, "accepted %2zu/%2zu draft tokens\n", accepted.size() - 1, n_draft);
                 }
 
+                const auto t0_acc = std::chrono::steady_clock::now();
                 common_speculative_accept(spec.get(), slot.id, accepted.size() - 1);
+                if (g_agy_mtp.enabled) {
+                    g_agy_mtp.accept_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0_acc).count();
+                    g_agy_mtp.cycles++;
+                    if (g_agy_mtp.cycles % 50 == 0) {
+                        fprintf(stderr, "[AGY_MTP_TIMERS] cycles=%d avg_draft=%.3f ms avg_verify=%.3f ms avg_accept=%.3f ms\n",
+                                g_agy_mtp.cycles, g_agy_mtp.draft_ms / g_agy_mtp.cycles, g_agy_mtp.verify_ms / g_agy_mtp.cycles, g_agy_mtp.accept_ms / g_agy_mtp.cycles);
+                    }
+                }
 
                 slot.spec_draft = std::move(accepted);
             }
