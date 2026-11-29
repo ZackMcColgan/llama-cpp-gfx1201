@@ -13119,6 +13119,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_TQ1_0, GGML_TYPE_F32, 28, 10, false, 1024, 1, 4096));
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_TQ1_0, GGML_TYPE_F32, 128, 8, false, 1024, 1, 2048));
 
+    // TQK6 / TQK7 parity coverage: MUL_MAT at batch 1 and MUL_MAT_ID at m=1..4 with shared experts
+    for (ggml_type type_a : {GGML_TYPE_TQK6, GGML_TYPE_TQK7}) {
+        test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 256, 1, 512, {1, 1}, {1, 1}));
+        for (int n = 1; n <= 4; ++n) {
+            test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 4, 2, false, 256, n, 512));
+        }
+    }
+
     // [TAG_MUL_MAT_ID_DUPLICATE_ID] repeated expert ids within a row.  Upstream keeps these `#if 0` "until CUDA
     // backend support is added"; the delivery has had that support since block 00 (every occurrence of a repeated
     // id gets its own compact row), so they are enabled here as the standing oracle for the duplicate path
