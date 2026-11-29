@@ -32,6 +32,10 @@
 #define NOMINMAX
 #endif
 #include <windows.h>   // the pool's disk tier: CreateFileA/ReadFile(OVERLAPPED)/FILE_FLAG_NO_BUFFERING
+#include <dxgi1_4.h>   // IDXGIAdapter3::QueryVideoMemoryInfo for live WDDM dedicated budget
+#ifdef small
+#undef small
+#endif
 #include <malloc.h>    // _aligned_malloc/_aligned_free (the aligned bounce the unbuffered reads need)
 #include <io.h>
 #include <process.h>
@@ -7084,6 +7088,54 @@ static bool moe_cache_identity_pref() {
     return on;
 }
 
+#ifdef _WIN32
+// Query live Windows WDDM dedicated VRAM budget & current usage via DXGI.
+// Returns true if queried successfully, setting out_budget_bytes and out_usage_bytes.
+static bool moe_win32_query_dxgi_vram(uint64_t * out_budget_bytes, uint64_t * out_usage_bytes) {
+    HMODULE hDxgi = LoadLibraryA("dxgi.dll");
+    if (!hDxgi) {
+        return false;
+    }
+    typedef HRESULT (WINAPI * PFN_CreateDXGIFactory1)(REFIID, void **);
+    auto pCreateDXGIFactory1 = (PFN_CreateDXGIFactory1) GetProcAddress(hDxgi, "CreateDXGIFactory1");
+    if (!pCreateDXGIFactory1) {
+        FreeLibrary(hDxgi);
+        return false;
+    }
+    IDXGIFactory1 * pFactory = nullptr;
+    if (FAILED(pCreateDXGIFactory1(__uuidof(IDXGIFactory1), (void **) &pFactory)) || !pFactory) {
+        FreeLibrary(hDxgi);
+        return false;
+    }
+    bool ok = false;
+    IDXGIAdapter1 * pAdapter = nullptr;
+    for (UINT idx = 0; pFactory->EnumAdapters1(idx, &pAdapter) != DXGI_ERROR_NOT_FOUND; ++idx) {
+        DXGI_ADAPTER_DESC1 desc;
+        if (SUCCEEDED(pAdapter->GetDesc1(&desc)) && !(desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) && desc.DedicatedVideoMemory > 0) {
+            IDXGIAdapter3 * pAdapter3 = nullptr;
+            if (SUCCEEDED(pAdapter->QueryInterface(__uuidof(IDXGIAdapter3), (void **) &pAdapter3)) && pAdapter3) {
+                DXGI_QUERY_VIDEO_MEMORY_INFO vmi = {};
+                if (SUCCEEDED(pAdapter3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &vmi))) {
+                    *out_budget_bytes = vmi.Budget;
+                    *out_usage_bytes  = vmi.CurrentUsage;
+                    ok = true;
+                }
+                pAdapter3->Release();
+            }
+            pAdapter->Release();
+            if (ok) {
+                break;
+            }
+        } else {
+            pAdapter->Release();
+        }
+    }
+    pFactory->Release();
+    FreeLibrary(hDxgi);
+    return ok;
+}
+#endif
+
 void alloc_all_locked() {
     g_write_seq++;
     if (g_sized) {
@@ -7271,6 +7323,32 @@ void alloc_all_locked() {
                     g_alloc_clamped++;
                 }
             }
+#ifdef _WIN32
+            if (g_auto) {
+                uint64_t dxgi_budget = 0, dxgi_usage = 0;
+                if (moe_win32_query_dxgi_vram(&dxgi_budget, &dxgi_usage)) {
+                    const uint64_t wddm_reserve = 512ULL * 1024 * 1024;
+                    const uint64_t target_usage = dxgi_budget > wddm_reserve ? dxgi_budget - wddm_reserve : 0;
+                    const uint64_t excess = dxgi_usage > target_usage ? dxgi_usage - target_usage : 0;
+                    const size_t dxgi_cap = budget > (size_t) excess ? budget - (size_t) excess : 0;
+                    GGML_LOG_WARN("%s: device %d: WDDM DXGI dedicated budget=%.1f MiB, current_usage=%.1f MiB, "
+                                  "reserve=%.1f MiB -> target_usage=%.1f MiB (excess=%.1f MiB); "
+                                  "arena cap %.1f MiB -> %.1f MiB\n",
+                                  __func__, d,
+                                  (double) dxgi_budget / (1024 * 1024),
+                                  (double) dxgi_usage / (1024 * 1024),
+                                  (double) wddm_reserve / (1024 * 1024),
+                                  (double) target_usage / (1024 * 1024),
+                                  (double) excess / (1024 * 1024),
+                                  (double) budget / (1024 * 1024),
+                                  (double) dxgi_cap / (1024 * 1024));
+                    if (dxgi_cap < budget) {
+                        budget = dxgi_cap;
+                        g_alloc_clamped++;
+                    }
+                }
+            }
+#endif
         }
         int slots = dev_one_bytes[d] > 0 ? (int) (budget / (size_t) dev_one_bytes[d]) : 0;
         if (slots < 0) {
