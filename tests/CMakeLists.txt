@@ -185,6 +185,7 @@ llama_build(test-logits-width-probe.cpp)
 llama_build(test-mtp-draft-vocab.cpp) # needs a qwen35/qwen35moe model with an MTP head: -m MODEL
 # multi-sequence gate/beta fusion regression (issue #204): no model needed, skips without a CUDA device
 llama_build_and_test(test-fusion-gate-beta-multiseq.cpp LINK ggml)
+llama_build(bench-moe-tq.cpp LINK ggml)
 
 if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     # these tests are disabled on Windows because they use internal functions not exported with LLAMA_API (when building with shared libraries)
