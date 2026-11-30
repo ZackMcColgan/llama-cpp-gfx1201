@@ -23,6 +23,39 @@ struct moe_verify_plan_buf_t {
 static moe_verify_plan_buf_t g_verify_plan[GGML_CUDA_MAX_DEVICES];
 static std::mutex            g_verify_plan_mu;
 
+static bool moe_stream_capturing(cudaStream_t stream) {
+#if defined(GGML_USE_HIP)
+    hipStreamCaptureStatus cap = hipStreamCaptureStatusNone;
+    return hipStreamIsCapturing(stream, &cap) == hipSuccess && cap != hipStreamCaptureStatusNone;
+#else
+    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+    return cudaStreamIsCapturing(stream, &cap) == cudaSuccess && cap != cudaStreamCaptureStatusNone;
+#endif
+}
+
+// Allocate the dedup plan buffers on first use (never inside a graph capture: a capturing
+// first call leaves them unallocated and the grouped path falls back, exactly as before).
+// The launch calls this once near its top so the buffers exist before any capturing verify
+// call needs them; the grouped branch re-fetches through the same helper.
+static moe_verify_plan_buf_t * moe_verify_plan_ensure(int dev, bool capturing) {
+    if (dev < 0 || dev >= GGML_CUDA_MAX_DEVICES) {
+        return nullptr;
+    }
+    std::lock_guard<std::mutex> lk(g_verify_plan_mu);
+    moe_verify_plan_buf_t & b = g_verify_plan[dev];
+    if (!b.failed && b.d_expert == nullptr && !capturing) {
+        if (cudaMalloc((void **) &b.d_expert, 256 * sizeof(int32_t)) != cudaSuccess ||
+            cudaMalloc((void **) &b.d_offset, 256 * sizeof(int32_t)) != cudaSuccess ||
+            cudaMalloc((void **) &b.d_count,  256 * sizeof(int32_t)) != cudaSuccess ||
+            cudaMalloc((void **) &b.d_pairs,  256 * sizeof(int32_t)) != cudaSuccess ||
+            cudaMalloc((void **) &b.d_ngrp,   sizeof(int32_t))       != cudaSuccess) {
+            (void) cudaGetLastError();
+            b.failed = true;
+        }
+    }
+    return (!b.failed && b.d_expert != nullptr) ? &b : nullptr;
+}
+
 static __global__ void moe_verify_dedup_plan_kernel(
         const int32_t * __restrict__ ids,
         uint32_t nchannels_dst, uint32_t ncols_dst, uint32_t ids_stride,
@@ -605,6 +638,10 @@ void mul_mat_vec_q_moe_launch(
     const uint32_t cold_gate_channel_stride = cold_gate_channel_bytes > 0 ? (uint32_t) (cold_gate_channel_bytes / ts) : 0;
     const uint32_t cold_gate_row_stride     = cold_gate_row_bytes     > 0 ? (uint32_t) (cold_gate_row_bytes     / ts) : 0;
 
+    // Pre-allocate the verify dedup plan buffers outside any graph capture; the grouped
+    // branch below re-fetches them through the same helper.
+    (void) moe_verify_plan_ensure(ggml_cuda_get_device(), moe_stream_capturing(stream));
+
     // rows_per_block scaled for short-K expert GEMMs: the item-split loop in
     // mul_mat_vec_q_moe spreads (row, kblock) items over the 8 thread groups,
     // so pick rows_per_block to fill them (e.g. the down K=512 -> rpb=4).
@@ -730,37 +767,16 @@ void mul_mat_vec_q_moe_launch(
     }();
     if (verify_grouped_on && !has_fusion && !use_stage && ncols_dst > 1 && ncols_dst <= 8 &&
             nchannels_dst * ncols_dst <= 256 && dev >= 0 && dev < GGML_CUDA_MAX_DEVICES) {
-#if defined(GGML_USE_HIP)
-        hipStreamCaptureStatus cap = hipStreamCaptureStatusNone;
-        const bool capturing = (hipStreamIsCapturing(stream, &cap) == hipSuccess && cap != hipStreamCaptureStatusNone);
-#else
-        cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
-        const bool capturing = (cudaStreamIsCapturing(stream, &cap) == cudaSuccess && cap != cudaStreamCaptureStatusNone);
-#endif
-        moe_verify_plan_buf_t * pb = nullptr;
-        {
-            std::lock_guard<std::mutex> lk(g_verify_plan_mu);
-            moe_verify_plan_buf_t & b = g_verify_plan[dev];
-            if (!b.failed && b.d_expert == nullptr && !capturing) {
-                if (cudaMalloc((void **) &b.d_expert, 256 * sizeof(int32_t)) != cudaSuccess ||
-                    cudaMalloc((void **) &b.d_offset, 256 * sizeof(int32_t)) != cudaSuccess ||
-                    cudaMalloc((void **) &b.d_count,  256 * sizeof(int32_t)) != cudaSuccess ||
-                    cudaMalloc((void **) &b.d_pairs,  256 * sizeof(int32_t)) != cudaSuccess ||
-                    cudaMalloc((void **) &b.d_ngrp,   sizeof(int32_t))       != cudaSuccess) {
-                    (void) cudaGetLastError();
-                    b.failed = true;
-                }
-            }
-            if (!b.failed && b.d_expert != nullptr) {
-                pb = &b;
-            }
-        }
+        moe_verify_plan_buf_t * pb = moe_verify_plan_ensure(dev, moe_stream_capturing(stream));
         if (pb != nullptr) {
             moe_verify_dedup_plan_kernel<<<1, 32, 0, stream>>>(
                 ids, (uint32_t) nchannels_dst, ncols_dst, ids_stride,
                 pb->d_expert, pb->d_offset, pb->d_count, pb->d_pairs, pb->d_ngrp);
-            const dim3 g_nums(nblocks_rows, (uint32_t) nchannels_dst * ncols_dst);
+            dim3 g_nums((nrows_x + rpb - 1) / rpb, (uint32_t) nchannels_dst * ncols_dst);
             const dim3 g_dims(warp_size, 1);
+            if (ggml_cuda_grid_stall_pad(g_nums, g_dims, "mul_mat_vec_q_moe_grouped")) {
+                g_nums.x++;   // the kernel returns for row0 >= nrows_x
+            }
             const ggml_cuda_kernel_launch_params g_params(g_nums, g_dims, 0, stream);
             const auto launch_grp = [&](auto rpb_c) {
                 constexpr int RPB = decltype(rpb_c)::value;
