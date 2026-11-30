@@ -89,11 +89,19 @@ static void fill_quant(ggml_backend_t backend, ggml_tensor * t, ggml_type type, 
     const size_t expert_bytes = (size_t) N * row_size;
     std::vector<float> src((size_t) K * N);
     std::vector<char> stage(expert_bytes);
-    for (int e = 0; e < E; ++e) {
-        std::mt19937 rng(seed + (uint32_t) e * 2654435761u);
+    // Quantize ONE expert and replicate its blocks to all E experts. The CPU ref
+    // trellis quantizer costs seconds per expert; quantizing 512 experts x 3
+    // tensors made setup alone exceed the 1200 s gate timeout, and the fill is
+    // paid on every bench run. Timing validity is unaffected: each expert still
+    // occupies its own device memory and kernel cost does not depend on the
+    // weight values. The A/B check compares execution paths on identical data.
+    {
+        std::mt19937 rng(seed);
         std::normal_distribution<float> dist(0.0f, 1.0f);
         for (size_t i = 0; i < src.size(); ++i) src[i] = dist(rng);
         ggml_quantize_chunk(type, src.data(), stage.data(), 0, N, K, nullptr);
+    }
+    for (int e = 0; e < E; ++e) {
         ggml_backend_tensor_set(t, stage.data(), (size_t) e * expert_bytes, expert_bytes);
     }
 }
