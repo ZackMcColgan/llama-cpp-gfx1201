@@ -3779,7 +3779,7 @@ bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor, const bool 
                                    src0->view_src;
 
     const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
-    bool use_mul_mat_vec_q = ggml_cuda_should_use_mmvq(src0->type, cc, src1->ne[1]) && !bad_padding_clear &&
+    bool use_mul_mat_vec_q = ggml_cuda_should_use_mmvq(src0->type, cc, tensor->op == GGML_OP_MUL_MAT_ID ? dst->ne[2] : src1->ne[1]) && !bad_padding_clear &&
                              src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32;
 
     // fusion is not universally faster on Pascal (and older)
