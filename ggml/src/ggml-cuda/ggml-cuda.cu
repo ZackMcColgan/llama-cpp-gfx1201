@@ -10163,8 +10163,9 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     // (a scope guard: every return path) keeps the repair's premise to the pass that made the promise.
     struct moe_cache_pass_guard {
         int device;
-        ~moe_cache_pass_guard() { (void) moe_cache_pass_end(device); }
-    } moe_cache_pass_guard_inst{cuda_ctx->device};
+        cudaStream_t stream;
+        ~moe_cache_pass_guard() { (void) moe_cache_pass_end(device, stream); }
+    } moe_cache_pass_guard_inst{cuda_ctx->device, cuda_ctx->stream()};
 
     bool use_cuda_graph             = false;
     bool cuda_graph_update_required = false;

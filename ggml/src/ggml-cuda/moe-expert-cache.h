@@ -436,7 +436,7 @@ size_t moe_cache_repair_copy(const struct ggml_tensor * weight_cpy, int device, 
 // of an address match against a buffer the next pass recycled (issue #327: 138 routed tables re-read from the host
 // master, ~10.4 s, on every 30-34 token prompt).  Returns the number of promises dropped, and adds it to the
 // `stale` census counter.
-int64_t moe_cache_pass_end(int device);
+int64_t moe_cache_pass_end(int device, void * stream);
 
 // Structural takeover for the decode/verify band: true when the table is cache-managed and the consumer
 // can read the arena without the host routing (an identity table, served with the raw ids).  Every other
