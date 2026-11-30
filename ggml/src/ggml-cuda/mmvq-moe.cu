@@ -116,6 +116,90 @@ static __global__ void moe_verify_dedup_plan_kernel(
     *out_ngrp = ngrp;
 }
 
+// One chunk of M_TILE tokens sharing an expert (one group from the dedup plan).
+// M_TILE and c_rows_per_block are compile-time so the accumulator is statically
+// indexed on both axes: the original chunk loop indexed tmp by the runtime token
+// count, by the item-derived row, and by threadIdx.x at writeback, which forced
+// tmp into local memory (16 B per row + 4 B of private segment at every
+// rows-per-block). Here the k-block loop is outer and the row loop is unrolled
+// inside it; per output the k-blocks still accumulate in ascending order, and
+// the writeback uses warp_reduce_sum's full-warp result (lane i writes row i).
+// For trellis types the weights are decoded once per (row, k-block) and dotted
+// against every token in the chunk instead of being re-decoded per token.
+template <ggml_type type, int c_rows_per_block, int M_TILE>
+static __device__ __forceinline__ void moe_grouped_chunk(
+        const void * vx_use, const void * vy_ptr,
+        const int32_t * grp_pairs, const int32_t off, const int32_t p0,
+        const uint3 nchannels_y, const uint32_t stride_channel_y, const uint32_t stride_col_y,
+        float * dst_ptr, const int kbx_offset,
+        const uint32_t stride_row_x_use, const uint32_t stride_col_dst,
+        const uint32_t stride_channel_dst,
+        const int blocks_per_row_x, const int rows_valid, const int n_groups,
+        const int it_start, const int kqs, const int row0, const int nrows_x) {
+    constexpr int qk = ggml_cuda_type_traits<type>::qk;
+    constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+    constexpr vec_dot_q_cuda_t vec_dot_q_cuda = get_vec_dot_q_cuda(type, true);
+    const block_q8_1 * ys[M_TILE];
+#pragma unroll
+    for (int k = 0; k < M_TILE; ++k) {
+        const int32_t packed = grp_pairs[off + p0 + k];
+        const uint32_t channel_y = fastmodulo((uint32_t) (packed >> 8), nchannels_y);
+        ys[k] = ((const block_q8_1 *) vy_ptr) + channel_y * stride_channel_y + (uint32_t) (packed & 0xff) * stride_col_y;
+    }
+    float tmp[M_TILE][c_rows_per_block] = {};
+    for (int kb = it_start; kb < blocks_per_row_x; kb += n_groups) {
+        const int kby = kb * (qk / QK8_1);
+#pragma unroll
+        for (int i = 0; i < c_rows_per_block; ++i) {
+            if (i >= rows_valid) {
+                break;
+            }
+            const int row_kbx = kbx_offset + i * (int) stride_row_x_use + kb;
+#if defined(GGML_CUDA_TQ_SHARED_LUT) && !defined(GGML_CUDA_TQ_F32_DOT)
+            if constexpr (ggml_cuda_type_is_tq(type)) {
+                const int l = kqs / VDR_TQ_Q8_1_MMVQ;
+                int w[TQ_STEPS_LANE];
+                float d_w;
+                tq_decode_lane_i8_s<type>(vx_use, row_kbx, l, w, d_w);
+#pragma unroll
+                for (int k = 0; k < M_TILE; ++k) {
+                    const block_q8_1 * b8 = &ys[k][kby] + l/2;
+                    const int * q8 = (const int *) b8->qs + 4*(l & 1);
+                    int sumi = 0;
+#pragma unroll
+                    for (int s = 0; s < TQ_STEPS_LANE; ++s) {
+                        sumi = ggml_cuda_dp4a(w[s], q8[s], sumi);
+                    }
+                    tmp[k][i] += d_w * (__low2float(b8->ds) * TQ_LUT_I8_SCALE) * (float) sumi;
+                }
+            } else
+#endif
+            {
+#pragma unroll
+                for (int k = 0; k < M_TILE; ++k) {
+                    tmp[k][i] += vec_dot_q_cuda(vx_use, &ys[k][kby], row_kbx, kqs);
+                }
+            }
+        }
+    }
+#pragma unroll
+    for (int k = 0; k < M_TILE; ++k) {
+#pragma unroll
+        for (int i = 0; i < c_rows_per_block; ++i) {
+            tmp[k][i] = warp_reduce_sum<warp_size>(tmp[k][i]);
+        }
+#pragma unroll
+        for (int i = 0; i < c_rows_per_block; ++i) {
+            if ((int) threadIdx.x == i && (c_rows_per_block == 1 || (uint32_t) (row0 + i) < (uint32_t) nrows_x)) {
+                // (channel, token) re-decoded here instead of being kept live
+                // across the accumulation loop (register pressure).
+                const int32_t packed = grp_pairs[off + p0 + k];
+                dst_ptr[(uint32_t) (packed >> 8) * stride_channel_dst + (uint32_t) (packed & 0xff) * stride_col_dst + row0 + i] = tmp[k][i];
+            }
+        }
+    }
+}
+
 template <ggml_type type, int c_rows_per_block>
 __launch_bounds__(ggml_cuda_get_physical_warp_size(), 1)
 static __global__ void mul_mat_vec_q_moe_grouped(
@@ -162,42 +246,61 @@ static __global__ void mul_mat_vec_q_moe_grouped(
     const int blocks_per_row_x = (int) ncols_x / qk;
     const int rows_left  = (int) nrows_x - row0;
     const int rows_valid = rows_left < c_rows_per_block ? rows_left : c_rows_per_block;
-    const int n_items    = rows_valid * blocks_per_row_x;
     const int n_groups   = warp_size / (qi / vdr);
     const int kqs        = vdr * (threadIdx.x % (qi / vdr));
 
     const int32_t off = grp_offset[g];
     const int32_t cnt = grp_count[g];
 
-    for (int32_t p0 = 0; p0 < cnt; p0 += 4) {
-        const int32_t p_end = (p0 + 4 < cnt) ? (p0 + 4) : cnt;
-        const int32_t np = p_end - p0;
-        const block_q8_1 * ys[4] = {};
-        uint32_t chs[4] = {};
-        uint32_t toks[4] = {};
-        for (int32_t k = 0; k < np; k++) {
-            const int32_t packed = grp_pairs[off + p0 + k];
-            chs[k]  = (uint32_t) (packed >> 8);
-            toks[k] = (uint32_t) (packed & 0xff);
-            const uint32_t channel_y = fastmodulo(chs[k], nchannels_y);
-            ys[k] = ((const block_q8_1 *) vy_ptr) + channel_y * stride_channel_y + toks[k] * stride_col_y;
+#if defined(GGML_CUDA_TQ_SHARED_LUT) && !defined(GGML_CUDA_TQ_F32_DOT)
+    if constexpr (ggml_cuda_type_is_tq(type)) {
+        // Chunks are capped at 2 tokens: with the accumulator in registers, the
+        // 3/4-token chunk instantiations pushed this kernel to 93-95 VGPR (the
+        // metadata pre-gate caps at 64). Pairs keep the decode-once win for the
+        // common verify sharing case; larger groups run as multiple chunks.
+        for (int32_t p0 = 0; p0 < cnt; p0 += 2) {
+            const int32_t p_end = (p0 + 2 < cnt) ? (p0 + 2) : cnt;
+            const int32_t np = p_end - p0;
+            switch (np) {
+                case 1: moe_grouped_chunk<type, c_rows_per_block, 1>(vx_use, vy_ptr, grp_pairs, off, p0, nchannels_y, stride_channel_y, stride_col_y, dst_ptr, kbx_offset, stride_row_x_use, stride_col_dst, stride_channel_dst, blocks_per_row_x, rows_valid, n_groups, threadIdx.x / (qi / vdr), kqs, row0, (int) nrows_x); break;
+                default: moe_grouped_chunk<type, c_rows_per_block, 2>(vx_use, vy_ptr, grp_pairs, off, p0, nchannels_y, stride_channel_y, stride_col_y, dst_ptr, kbx_offset, stride_row_x_use, stride_col_dst, stride_channel_dst, blocks_per_row_x, rows_valid, n_groups, threadIdx.x / (qi / vdr), kqs, row0, (int) nrows_x); break;
+            }
         }
-        float tmp[4][c_rows_per_block] = {};
-        for (int it = threadIdx.x / (qi / vdr); it < n_items; it += n_groups) {
-            const int i   = it / blocks_per_row_x;
-            const int kbx = it % blocks_per_row_x;
-            const int kby = kbx * (qk / QK8_1);
-            const int row_kbx = kbx_offset + i * (int) stride_row_x_use + kbx;
+        return;
+    }
+#endif
+    {
+        const int n_items = rows_valid * blocks_per_row_x;
+        for (int32_t p0 = 0; p0 < cnt; p0 += 4) {
+            const int32_t p_end = (p0 + 4 < cnt) ? (p0 + 4) : cnt;
+            const int32_t np = p_end - p0;
+            const block_q8_1 * ys[4] = {};
+            uint32_t chs[4] = {};
+            uint32_t toks[4] = {};
             for (int32_t k = 0; k < np; k++) {
-                tmp[k][i] += vec_dot_q_cuda(vx_use, &ys[k][kby], row_kbx, kqs);
+                const int32_t packed = grp_pairs[off + p0 + k];
+                chs[k]  = (uint32_t) (packed >> 8);
+                toks[k] = (uint32_t) (packed & 0xff);
+                const uint32_t channel_y = fastmodulo(chs[k], nchannels_y);
+                ys[k] = ((const block_q8_1 *) vy_ptr) + channel_y * stride_channel_y + toks[k] * stride_col_y;
             }
-        }
-        for (int32_t k = 0; k < np; k++) {
-            for (int i = 0; i < c_rows_per_block; ++i) {
-                tmp[k][i] = warp_reduce_sum<warp_size>(tmp[k][i]);
+            float tmp[4][c_rows_per_block] = {};
+            for (int it = threadIdx.x / (qi / vdr); it < n_items; it += n_groups) {
+                const int i   = it / blocks_per_row_x;
+                const int kbx = it % blocks_per_row_x;
+                const int kby = kbx * (qk / QK8_1);
+                const int row_kbx = kbx_offset + i * (int) stride_row_x_use + kbx;
+                for (int32_t k = 0; k < np; k++) {
+                    tmp[k][i] += vec_dot_q_cuda(vx_use, &ys[k][kby], row_kbx, kqs);
+                }
             }
-            if (threadIdx.x < (uint32_t) c_rows_per_block && (c_rows_per_block == 1 || (uint32_t) (row0 + threadIdx.x) < nrows_x)) {
-                dst_ptr[chs[k] * stride_channel_dst + toks[k] * stride_col_dst + row0 + threadIdx.x] = tmp[k][threadIdx.x];
+            for (int32_t k = 0; k < np; k++) {
+                for (int i = 0; i < c_rows_per_block; ++i) {
+                    tmp[k][i] = warp_reduce_sum<warp_size>(tmp[k][i]);
+                }
+                if (threadIdx.x < (uint32_t) c_rows_per_block && (c_rows_per_block == 1 || (uint32_t) (row0 + threadIdx.x) < nrows_x)) {
+                    dst_ptr[chs[k] * stride_channel_dst + toks[k] * stride_col_dst + row0 + threadIdx.x] = tmp[k][threadIdx.x];
+                }
             }
         }
     }
@@ -727,28 +830,22 @@ void mul_mat_vec_q_moe_launch(
             moe_verify_dedup_plan_kernel<<<1, 32, 0, stream>>>(
                 ids, (uint32_t) nchannels_dst, ncols_dst, ids_stride,
                 pb->d_expert, pb->d_offset, pb->d_count, pb->d_pairs, pb->d_ngrp);
-            dim3 g_nums((nrows_x + rpb - 1) / rpb, (uint32_t) nchannels_dst * ncols_dst);
+            // Grouped launches at rows-per-block 2 regardless of the plain kernel's rpb:
+            // the tile's register budget is sized for it, and the metadata pre-gate owns
+            // the fallback to 1 if any variant spills. The grid is sized from rpb_grp.
+            constexpr int rpb_grp = 2;
+            dim3 g_nums((nrows_x + rpb_grp - 1) / rpb_grp, (uint32_t) nchannels_dst * ncols_dst);
             const dim3 g_dims(warp_size, 1);
             if (ggml_cuda_grid_stall_pad(g_nums, g_dims, "mul_mat_vec_q_moe_grouped")) {
                 g_nums.x++;   // the kernel returns for row0 >= nrows_x
             }
             const ggml_cuda_kernel_launch_params g_params(g_nums, g_dims, 0, stream);
-            const auto launch_grp = [&](auto rpb_c) {
-                constexpr int RPB = decltype(rpb_c)::value;
-                ggml_cuda_kernel_launch(mul_mat_vec_q_moe_grouped<type, RPB>, g_params,
-                    vx, vy, dst, pb->d_expert, pb->d_offset, pb->d_count, pb->d_pairs, pb->d_ngrp,
-                    ncols_x, nchannels_y, nrows_x,
-                    stride_row_x, stride_col_y, stride_col_dst,
-                    stride_channel_x, stride_channel_y, stride_channel_dst,
-                    cold_base, (uint32_t) n_res_cold, cold_channel_stride, cold_row_stride);
-            };
-            switch (rpb) {
-                case 2:  launch_grp(std::integral_constant<int, 2>{});  break;
-                case 4:  launch_grp(std::integral_constant<int, 4>{});  break;
-                case 8:  launch_grp(std::integral_constant<int, 8>{});  break;
-                case 16: launch_grp(std::integral_constant<int, 16>{}); break;
-                default: launch_grp(std::integral_constant<int, 2>{});  break;
-            }
+            ggml_cuda_kernel_launch(mul_mat_vec_q_moe_grouped<type, rpb_grp>, g_params,
+                vx, vy, dst, pb->d_expert, pb->d_offset, pb->d_count, pb->d_pairs, pb->d_ngrp,
+                ncols_x, nchannels_y, nrows_x,
+                stride_row_x, stride_col_y, stride_col_dst,
+                stride_channel_x, stride_channel_y, stride_channel_dst,
+                cold_base, (uint32_t) n_res_cold, cold_channel_stride, cold_row_stride);
             return;
         }
         // Plan buffers unavailable (capture in progress or alloc failure): fall through to

@@ -188,6 +188,27 @@ static __device__ __forceinline__ float vec_dot_tq_q8_1_s(
     }
     return __half2float(b->d) * (__low2float(b8->ds) * TQ_LUT_I8_SCALE) * (float) sumi;
 }
+
+// Decode lane l of trellis block kbx ONCE into packed int8 weights w (dp4a operands) plus the
+// block scale d_w, so a verify tile can dot the same decoded weights against several tokens'
+// q8_1 values instead of re-decoding per token. Bit-exact vs vec_dot_tq_q8_1_s as long as the
+// caller accumulates d_w * (__low2float(b8->ds) * TQ_LUT_I8_SCALE) * (float) sumi -- the
+// original association; folding TQ_LUT_I8_SCALE into d_w here would re-associate the product.
+template <ggml_type type>
+static __device__ __forceinline__ void tq_decode_lane_i8_s(
+        const void * __restrict__ vbq, const int kbx, const int l,
+        int w[TQ_STEPS_LANE], float & d_w) {
+    typedef typename tq_block_info<type>::block_t block_t;
+    const block_t * b = (const block_t *) vbq + kbx;
+    uint32_t s[TQ_STEPS_LANE];
+    tq_states4<type>(b->qs, l, s);
+#pragma unroll
+    for (int i = 0; i < TQ_STEPS_LANE; ++i) {
+        const uint32_t x = (s[i] & TQ_STATE_MASK) * 0x9e3779b1u;
+        w[i] = (int) ((uint32_t) tq_lut_i8_s[x >> 21] | ((uint32_t) tq_lut_i8_s[(x >> 10) & 2047u] << 16));
+    }
+    d_w = __half2float(b->d);
+}
 #endif // GGML_CUDA_TQ_F32_DOT
 
 // MMQ (batched) path: lane l of block x as 16 int8 values (4 packed ints, weight order) with
