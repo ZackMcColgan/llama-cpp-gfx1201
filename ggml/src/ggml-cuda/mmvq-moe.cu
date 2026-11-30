@@ -319,6 +319,76 @@ static __global__ void mul_mat_vec_q_moe_grouped(
     }
 }
 
+#if defined(GGML_CUDA_TQ_SHARED_LUT) && !defined(GGML_CUDA_TQ_F32_DOT)
+// Step 2 (Spark Lever 4): multi-warp grouped kernel for short-K trellis ops
+// (the down projection: blocks_per_row_x = 5). W_WARPS warps share one expert
+// group and one shared-LUT load per block; the single-warp kernel reloads the
+// 4 KiB LUT for every 2-row block (1,280 loads per group at 2,560 rows), here
+// it is ceil(nrows_x / (W_WARPS * RPB_WARP)) loads per group. The math is
+// moe_grouped_chunk verbatim on each warp's row slice, so results are
+// bit-identical to the single-warp grouped kernel. The group-uniform
+// early-outs (group id, block row) run BEFORE the LUT load; the per-warp row
+// check runs AFTER it, because tq_lut_i8_load_shared ends in __syncthreads
+// and every warp in the block must reach it.
+template <ggml_type type, int W_WARPS, int RPB_WARP>
+__launch_bounds__(W_WARPS * 32, 1)
+static __global__ void mul_mat_vec_q_moe_grouped_mw(
+        const void * vx_ptr, const void * vy_ptr, float * dst_ptr,
+        const int32_t * __restrict__ grp_expert,
+        const int32_t * __restrict__ grp_offset,
+        const int32_t * __restrict__ grp_count,
+        const int32_t * __restrict__ grp_pairs,
+        const int32_t * __restrict__ d_ngrp,
+        const uint32_t ncols_x, const uint3 nchannels_y, const uint32_t nrows_x,
+        const uint32_t stride_row_x, const uint32_t stride_col_y, const uint32_t stride_col_dst,
+        const uint32_t stride_channel_x, const uint32_t stride_channel_y, const uint32_t stride_channel_dst,
+        const void * cold_base, const uint32_t n_res_cold,
+        const uint32_t cold_channel_stride, const uint32_t cold_row_stride,
+        const float * x_scale, const uint32_t nchannels_dst) {
+    const int32_t g = (int32_t) blockIdx.y;
+    const int block_row0 = (W_WARPS * RPB_WARP) * (int) blockIdx.x;
+    if (g >= *d_ngrp || block_row0 >= (int) nrows_x) {
+        return;
+    }
+    constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+    tq_lut_i8_load_shared((int) threadIdx.y * warp_size + (int) threadIdx.x, W_WARPS * warp_size);
+
+    const int row0 = block_row0 + (int) threadIdx.y * RPB_WARP;
+    if (row0 >= (int) nrows_x) {
+        return;
+    }
+    constexpr int qk = ggml_cuda_type_traits<type>::qk;
+    constexpr int qi = ggml_cuda_type_traits<type>::qi;
+    constexpr int vdr = get_vdr_mmvq(type, true);
+
+    const int32_t raw_id = grp_expert[g];
+    const uint32_t channel_x_raw = (uint32_t) raw_id;
+    const bool cold = cold_base != nullptr && channel_x_raw >= n_res_cold;
+    const void * vx_use = cold ? cold_base : vx_ptr;
+    const uint32_t channel_x = cold ? (channel_x_raw - n_res_cold) : channel_x_raw;
+    const uint32_t stride_channel_x_use = cold ? cold_channel_stride : stride_channel_x;
+    const uint32_t stride_row_x_use     = (cold && cold_row_stride != 0) ? cold_row_stride : stride_row_x;
+    const int kbx_offset = (int) (channel_x * stride_channel_x_use + (uint32_t) row0 * stride_row_x_use);
+
+    const int blocks_per_row_x = (int) ncols_x / qk;
+    const int rows_left  = (int) nrows_x - row0;
+    const int rows_valid = rows_left < RPB_WARP ? rows_left : RPB_WARP;
+    const int n_groups   = warp_size / (qi / vdr);
+    const int kqs        = vdr * (threadIdx.x % (qi / vdr));
+
+    const int32_t off = grp_offset[g];
+    const int32_t cnt = grp_count[g];
+    for (int32_t p0 = 0; p0 < cnt; p0 += 2) {
+        const int32_t p_end = (p0 + 2 < cnt) ? (p0 + 2) : cnt;
+        const int32_t np = p_end - p0;
+        switch (np) {
+            case 1: moe_grouped_chunk<type, RPB_WARP, 1>(vx_use, vy_ptr, grp_pairs, off, p0, nchannels_y, stride_channel_y, stride_col_y, dst_ptr, kbx_offset, stride_row_x_use, stride_col_dst, stride_channel_dst, blocks_per_row_x, rows_valid, n_groups, threadIdx.x / (qi / vdr), kqs, row0, (int) nrows_x, x_scale, nchannels_dst); break;
+            default: moe_grouped_chunk<type, RPB_WARP, 2>(vx_use, vy_ptr, grp_pairs, off, p0, nchannels_y, stride_channel_y, stride_col_y, dst_ptr, kbx_offset, stride_row_x_use, stride_col_dst, stride_channel_dst, blocks_per_row_x, rows_valid, n_groups, threadIdx.x / (qi / vdr), kqs, row0, (int) nrows_x, x_scale, nchannels_dst); break;
+        }
+    }
+}
+#endif // GGML_CUDA_TQ_SHARED_LUT && !GGML_CUDA_TQ_F32_DOT
+
 // Dedicated MoE multi-token kernel.
 // Grid: (ceil(nrows_x / c_rows_per_block), nchannels_dst)
 // Block: (warp_size, ncols_dst) - each warp handles one token independently.
@@ -854,6 +924,31 @@ void mul_mat_vec_q_moe_launch(
             moe_verify_dedup_plan_kernel<<<1, 32, 0, stream>>>(
                 ids, (uint32_t) nchannels_dst, ncols_dst, ids_stride,
                 pb->d_expert, pb->d_offset, pb->d_count, pb->d_pairs, pb->d_ngrp);
+#if defined(GGML_CUDA_TQ_SHARED_LUT) && !defined(GGML_CUDA_TQ_F32_DOT)
+            // Step 2: short-K trellis ops (down) go to the multi-warp kernel:
+            // one shared-LUT load per W_WARPS row slices instead of per block.
+            static const bool mw_grouped_on = [] { const char * e = getenv("GGML_CUDA_MOE_VERIFY_GROUPED_MW"); return e == nullptr || atoi(e) != 0; }();
+            if (mw_grouped_on && ggml_cuda_type_is_tq(type)) {
+                const int bpr_mw = (int) (ncols_x / (uint32_t) ggml_cuda_type_traits<type>::qk);
+                if (bpr_mw > 0 && bpr_mw < 8) {
+                    constexpr int rpb_mw = 8 * 2;
+                    dim3 g_nums_mw((nrows_x + rpb_mw - 1) / rpb_mw, (uint32_t) nchannels_dst * ncols_dst);
+                    const dim3 g_dims_mw(warp_size, 8);
+                    if (ggml_cuda_grid_stall_pad(g_nums_mw, g_dims_mw, "mul_mat_vec_q_moe_grouped_mw")) {
+                        g_nums_mw.x++;
+                    }
+                    const ggml_cuda_kernel_launch_params g_params_mw(g_nums_mw, g_dims_mw, 0, stream);
+                    ggml_cuda_kernel_launch(mul_mat_vec_q_moe_grouped_mw<type, 8, 2>, g_params_mw,
+                        vx, vy, dst, pb->d_expert, pb->d_offset, pb->d_count, pb->d_pairs, pb->d_ngrp,
+                        ncols_x, nchannels_y, nrows_x,
+                        stride_row_x, stride_col_y, stride_col_dst,
+                        stride_channel_x, stride_channel_y, stride_channel_dst,
+                        cold_base, (uint32_t) n_res_cold, cold_channel_stride, cold_row_stride,
+                        fusion.x_scale_channel_dst ? (const float *) fusion.x_scale : nullptr, (uint32_t) nchannels_dst);
+                    return;
+                }
+            }
+#endif
             // Grouped launches at rows-per-block 2 regardless of the plain kernel's rpb:
             // the tile's register budget is sized for it, and the metadata pre-gate owns
             // the fallback to 1 if any variant spills. The grid is sized from rpb_grp.
