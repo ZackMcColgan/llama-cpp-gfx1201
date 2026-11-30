@@ -81,23 +81,29 @@ static int count_unique(const std::vector<int32_t> & ids) {
 }
 
 // Fill a quantized 3D weight tensor {K,N,E} with deterministic seeded F32 -> quantized.
-static void fill_quant(ggml_tensor * t, ggml_type type, int K, int N, int E, uint32_t seed) {
+// t->data is a DEVICE pointer after backend allocation, so we must quantize into a
+// HOST staging buffer and upload via ggml_backend_tensor_set (the host ref quantizer
+// cannot memcpy directly into device memory).
+static void fill_quant(ggml_backend_t backend, ggml_tensor * t, ggml_type type, int K, int N, int E, uint32_t seed) {
     const size_t row_size = ggml_row_size(type, K);
+    const size_t expert_bytes = (size_t) N * row_size;
     std::vector<float> src((size_t) K * N);
-    char * dst = (char *) t->data;
+    std::vector<char> stage(expert_bytes);
     for (int e = 0; e < E; ++e) {
         std::mt19937 rng(seed + (uint32_t) e * 2654435761u);
         std::normal_distribution<float> dist(0.0f, 1.0f);
         for (size_t i = 0; i < src.size(); ++i) src[i] = dist(rng);
-        ggml_quantize_chunk(type, src.data(), dst + (size_t) e * N * row_size, 0, N, K, nullptr);
+        ggml_quantize_chunk(type, src.data(), stage.data(), 0, N, K, nullptr);
+        ggml_backend_tensor_set(t, stage.data(), (size_t) e * expert_bytes, expert_bytes);
     }
 }
 
-static void fill_x(ggml_tensor * x, int M, uint32_t seed) {
+static void fill_x(ggml_backend_t backend, ggml_tensor * x, int M, uint32_t seed) {
     std::mt19937 rng(seed);
     std::normal_distribution<float> dist(0.0f, 0.1f);
-    float * d = (float *) x->data;
-    for (int i = 0; i < K_GU * M; ++i) d[i] = dist(rng);
+    std::vector<float> host((size_t) K_GU * M);
+    for (int i = 0; i < K_GU * M; ++i) host[i] = dist(rng);
+    ggml_backend_tensor_set(x, host.data(), 0, host.size() * sizeof(float));
 }
 
 static double time_graph(ggml_backend_t backend, ggml_cgraph * gf) {
@@ -172,9 +178,9 @@ int main(int argc, char ** argv) {
     }
 
     // Fill weights (quantized) and activations on device.
-    fill_quant(w_gate, GGML_TYPE_TQK6, K_GU, N_GU, N_EXP, 42);
-    fill_quant(w_up,   GGML_TYPE_TQK6, K_GU, N_GU, N_EXP, 42);
-    fill_quant(w_down, GGML_TYPE_TQK7, K_DOWN, N_DOWN, N_EXP, 42);
+    fill_quant(backend, w_gate, GGML_TYPE_TQK6, K_GU, N_GU, N_EXP, 42);
+    fill_quant(backend, w_up,   GGML_TYPE_TQK6, K_GU, N_GU, N_EXP, 42);
+    fill_quant(backend, w_down, GGML_TYPE_TQK7, K_DOWN, N_DOWN, N_EXP, 42);
 
     {
         std::vector<int32_t> v;
@@ -182,8 +188,8 @@ int main(int argc, char ** argv) {
         gen_ids(1, 4, v); ggml_backend_tensor_set(ids_sh, v.data(), 0, v.size() * sizeof(int32_t));
         gen_ids(2, 4, v); ggml_backend_tensor_set(ids_dj, v.data(), 0, v.size() * sizeof(int32_t));
         gen_ids(3, 4, v); ggml_backend_tensor_set(ids_v4, v.data(), 0, v.size() * sizeof(int32_t));
-        fill_x(x1, 1, 1234);
-        fill_x(x4, 4, 1234);
+        fill_x(backend, x1, 1, 1234);
+        fill_x(backend, x4, 4, 1234);
     }
 
     // ---- Per-shape graph construction ----
