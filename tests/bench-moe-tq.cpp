@@ -228,10 +228,18 @@ int main(int argc, char ** argv) {
         ggml_tensor * up_out   = ggml_mul_mat_id(ctx_g, w_up, x, ids);
         // g_gate: gate_out = mul_mat_id(w_gate, x, ids)
         ggml_tensor * gate_out = ggml_mul_mat_id(ctx_g, w_gate, x, ids);
-        // g_glu:  glu_out = swiglu_split(gate_out, up_out)
-        ggml_tensor * glu_out  = ggml_swiglu_split(ctx_g, gate_out, up_out);
-        // g_down: down_out = mul_mat_id(w_down, glu_out, ids)
-        ggml_tensor * down_out = ggml_mul_mat_id(ctx_g, w_down, glu_out, ids);
+        // Step 0 fix (Spark Lever 4): isolated graphs. gf_glu/gf_down previously
+        // expanded the full gate+up ancestor chain (ggml_build_forward_expand
+        // follows ancestors), so "down" timed fused_gu + isolated down and both
+        // totals double-counted. Standalone leaf inputs break the chain: each
+        // graph times exactly ONE op.
+        ggml_tensor * gate_in  = ggml_new_tensor_3d(ctx_g, GGML_TYPE_F32, N_GU, NC, M);
+        ggml_tensor * up_in    = ggml_new_tensor_3d(ctx_g, GGML_TYPE_F32, N_GU, NC, M);
+        // g_glu:  glu_out = swiglu_split(gate_in, up_in)
+        ggml_tensor * glu_out  = ggml_swiglu_split(ctx_g, gate_in, up_in);
+        ggml_tensor * glu_in   = ggml_new_tensor_3d(ctx_g, GGML_TYPE_F32, N_GU, NC, M);
+        // g_down: down_out = mul_mat_id(w_down, glu_in, ids)
+        ggml_tensor * down_out = ggml_mul_mat_id(ctx_g, w_down, glu_in, ids);
         // g_fused_gu: fused_out = swiglu_split(mul_mat_id(w_gate,x,ids), mul_mat_id(w_up,x,ids))
         ggml_tensor * fused_gu = ggml_swiglu_split(ctx_g,
             ggml_mul_mat_id(ctx_g, w_gate, x, ids),
@@ -256,10 +264,15 @@ int main(int argc, char ** argv) {
         ggml_cgraph * gf_down  = build(down_out);
         ggml_cgraph * gf_fused = build(fused_gu);
 
-        // Compute gate & up first so glu/down have valid inputs.
+        // Compute gate & up first, copy into the leaf inputs, then compute glu/down.
+        // Copies are one-time setup, outside all timing.
         ggml_backend_graph_compute(backend, gf_gate);
         ggml_backend_graph_compute(backend, gf_up);
+        ggml_backend_tensor_copy(gate_out, gate_in);
+        ggml_backend_tensor_copy(up_out, up_in);
         ggml_backend_graph_compute(backend, gf_glu);
+        ggml_backend_tensor_copy(glu_out, glu_in);
+        ggml_backend_graph_compute(backend, gf_down);
 
         results[s].up      = to_48L(time_graph(backend, gf_up));
         results[s].gate    = to_48L(time_graph(backend, gf_gate));
