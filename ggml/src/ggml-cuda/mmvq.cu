@@ -1965,6 +1965,10 @@ void ggml_cuda_mul_mat_vec_q(
             GGML_ASSERT(fusion->gate->type == src0->type && ggml_are_same_stride(fusion->gate, src0));
             fusion_local.gate = fusion->gate->data;
         }
+        if (fusion->gate_ids) {
+            fusion_local.gate_ids        = (const int32_t *) fusion->gate_ids->data;
+            fusion_local.gate_ids_stride = (uint32_t) (fusion->gate_ids->nb[1] / sizeof(int32_t));
+        }
         if (fusion->gate_bias) {
             GGML_ASSERT(fusion->gate_bias->type == GGML_TYPE_F32);
             GGML_ASSERT(fusion->gate_bias->ne[0] == dst->ne[0]);
@@ -3879,15 +3883,16 @@ int ggml_cuda_match_shared_expert_try_fuse(ggml_backend_cuda_context & ctx, cons
     // issue #294: the ROUTED pair is read directly (the shared pair is a dense weight), so resolve both
     // routed lanes through the cache exactly as the per-op chain would.  One lane served and one staged
     // (MIXED) means the scheduler filled only one copy: stand the fusion down.
-    ggml_tensor src0_c, ids_c, gate_c;
+    ggml_tensor src0_c, ids_c, gate_c, gate_ids_c;
     const moe_cache_serve_status serve = moe_cache_fusion_serve(routed, up->src[0], fusion.gate, up->src[2],
-                                                               ctx.device, ctx.stream(), &src0_c, &ids_c, &gate_c);
+                                                               ctx.device, ctx.stream(), &src0_c, &ids_c, &gate_c, &gate_ids_c);
     moe_cache_fusion_launched(serve, 5);
     if (serve == MOE_CACHE_SERVE_MIXED) {
         return 0;
     }
     if (serve == MOE_CACHE_SERVE_IN_PLACE) {
-        fusion.gate = &gate_c;
+        fusion.gate     = &gate_c;
+        fusion.gate_ids = &gate_ids_c;
         ggml_cuda_mul_mat_vec_q(ctx, &src0_c, up->src[1], &ids_c, routed, &fusion);
     } else {
         // STAGED: the lanes the scheduler copied (the serve query re-filled any a broken take-over promise

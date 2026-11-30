@@ -14326,7 +14326,8 @@ size_t moe_cache_repair_copy(const ggml_tensor * weight_cpy, int device, void * 
 moe_cache_serve_status moe_cache_fusion_serve(const ggml_tensor * op, const ggml_tensor * src0,
                                              const ggml_tensor * gate, const ggml_tensor * ids,
                                              int device, void * stream,
-                                             ggml_tensor * src0_cpy, ggml_tensor * ids_cpy, ggml_tensor * gate_cpy) {
+                                             ggml_tensor * src0_cpy, ggml_tensor * ids_cpy, ggml_tensor * gate_cpy,
+                                             ggml_tensor * gate_ids_cpy) {
     if (!g_enabled || src0 == nullptr || ids == nullptr) {
         return MOE_CACHE_SERVE_NONE;
     }
@@ -14368,7 +14369,7 @@ moe_cache_serve_status moe_cache_fusion_serve(const ggml_tensor * op, const ggml
     }
     // Both lanes are served: build the shallow arena/remap copies.  The redirect re-resolves under the
     // lock, so a table that flips unserveable in between lands as MIXED (the caller stands down).
-    if (!moe_cache_redirect_fused(op, src0, gate, ids, device, stream, src0_cpy, ids_cpy, gate_cpy)) {
+    if (!moe_cache_redirect_fused(op, src0, gate, ids, device, stream, src0_cpy, ids_cpy, gate_cpy, gate_ids_cpy)) {
         return MOE_CACHE_SERVE_MIXED;
     }
     return MOE_CACHE_SERVE_IN_PLACE;
@@ -14412,6 +14413,35 @@ bool moe_cache_table_serves(const ggml_tensor * op, const ggml_tensor * weight, 
     }
     const table_t & t = g_tables[id];
     return t.identity && t.arena != nullptr && t.slots >= t.n_experts;
+}
+
+// The fusion-guard variant of moe_cache_table_serves: identity OR slot-remapped both serve, because
+// the fused gate+up+GLU consumer now carries the gate lane's own remap (gate_ids) instead of seeding
+// the gate lane from the up lane's ids.  Mirrors moe_cache_get_table's serve conditions; the serve
+// query (moe_cache_fusion_serve) re-validates per lane before any redirect is handed out.
+bool moe_cache_table_serves_any(const ggml_tensor * op, const ggml_tensor * weight, int device) {
+    if (!g_enabled || weight == nullptr) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(g_mutex);
+    int id = alias_find_checked(weight, device, op != nullptr ? name_layer(op) : -1);
+    if (id < 0 && op != nullptr && weight->buffer != nullptr) {
+        const auto sit = g_sem_to_id.find(std::make_tuple(name_layer(op), sem_role(weight), device));
+        if (sit != g_sem_to_id.end()) {
+            id = sit->second;
+        }
+    }
+    if (id < 0 || id >= (int) g_tables.size()) {
+        return false;
+    }
+    const table_t & t = g_tables[id];
+    if (t.fill_failed || t.arena == nullptr || t.slots <= 0) {
+        return false;
+    }
+    if (t.identity && t.slots >= t.n_experts) {
+        return true;
+    }
+    return t.remap_dev != nullptr && t.remap_n_used > 0;
 }
 
 // Caller holds `g_mutex`.  The single identity decision shared by `moe_cache_take_over` (which acts on it)
@@ -14509,7 +14539,8 @@ bool moe_cache_take_over(const ggml_tensor * weight, const ggml_tensor * weight_
 
 bool moe_cache_redirect_fused(const ggml_tensor * op, const ggml_tensor * src0, const ggml_tensor * gate,
                               const ggml_tensor * ids, int device, void * stream,
-                              ggml_tensor * src0_cpy, ggml_tensor * ids_cpy, ggml_tensor * gate_cpy) {
+                              ggml_tensor * src0_cpy, ggml_tensor * ids_cpy, ggml_tensor * gate_cpy,
+                              ggml_tensor * gate_ids_cpy) {
     if (!g_enabled || ids == nullptr || src0 == nullptr) {
         return false;
     }
@@ -14539,9 +14570,17 @@ bool moe_cache_redirect_fused(const ggml_tensor * op, const ggml_tensor * src0, 
     if (remap != nullptr && (nu != ids->ne[0] || nt != ids->ne[1])) {
         return false;
     }
-    // A gate remap must match the up shape (both lanes read the same routing).
-    if (gate_ok && gr != nullptr && (gnu != nu || gnt != nt)) {
+    // A gate remap must match the ROUTING shape.  (This used to compare against the UP lane's remap
+    // shape, which false-failed exactly the mixed case this function now serves: up identity leaves
+    // nu == nt == 0 while a remapped gate has gnu/gnt set.)
+    if (gate_ok && gr != nullptr && (gnu != ids->ne[0] || gnt != ids->ne[1])) {
         return false;   // never leave one lane redirected and the other reading a stale copy
+    }
+    // A caller that cannot carry the gate lane's own id stream (gate_ids_cpy == nullptr) still reads
+    // the gate lane through the up lane's ids, so divergent id streams (one lane remapped, or two
+    // different remaps) must stand the fusion down exactly as the old identity-only guard did.
+    if (gate_ok && gate_ids_cpy == nullptr && remap != gr) {
+        return false;
     }
     *src0_cpy = *src0;
     src0_cpy->data   = arena;
@@ -14556,6 +14595,16 @@ bool moe_cache_redirect_fused(const ggml_tensor * op, const ggml_tensor * src0, 
         *gate_cpy = *gate;
         gate_cpy->data   = gate_arena;
         gate_cpy->buffer = nullptr;
+    }
+    if (gate != nullptr && gate_ids_cpy != nullptr) {
+        // The gate lane's own id stream: its remap when it has one, else the raw routing ids (the
+        // same identity handling ids_cpy gets for the up lane above).
+        *gate_ids_cpy = *ids;
+        if (gr != nullptr) {
+            gate_ids_cpy->data  = gr;
+            gate_ids_cpy->nb[0] = sizeof(int32_t);
+            gate_ids_cpy->nb[1] = (size_t) gnu * sizeof(int32_t);
+        }
     }
     return true;
 }

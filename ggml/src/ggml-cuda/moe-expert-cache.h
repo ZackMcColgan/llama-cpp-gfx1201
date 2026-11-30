@@ -224,6 +224,11 @@ bool moe_cache_has_arena();
 // tensor the fused call site would redirect (the scheduler's copy or the original).
 bool moe_cache_table_serves(const struct ggml_tensor * op, const struct ggml_tensor * weight, int device);
 
+// Like moe_cache_table_serves, but a slot-remapped table also counts as serving: the fused gate+up+GLU
+// consumer can read a remapped gate lane through its own id stream (gate_ids), so the fusion guard no
+// longer needs both lanes to be identity.
+bool moe_cache_table_serves_any(const struct ggml_tensor * op, const struct ggml_tensor * weight, int device);
+
 // Geometry-only registration of a host-resident expert table (no routing needed).  The scheduler calls it
 // for every routed host-expert input of every split BEFORE the first split of a graph runs, which is what
 // arms the arena on a workload that never runs a <=8-token warmup pass and on `-sm tensor` (where the Meta
@@ -475,7 +480,8 @@ bool moe_cache_redirect_fused(const struct ggml_tensor * op,
                               void * stream,
                               struct ggml_tensor * src0_cpy,
                               struct ggml_tensor * ids_cpy,
-                              struct ggml_tensor * gate_cpy);
+                              struct ggml_tensor * gate_cpy,
+                              struct ggml_tensor * gate_ids_cpy = nullptr);
 
 // TODO #327: the PREFILL fusions' in-place contract.  A prefill MoE fusion (the MMB gate+up+GLU triple, the MMQ
 // gate+up+GLU triple, the MMQ shared-quantize pair, the MMQ swiglu->down fold) reads its expert table DIRECTLY
@@ -518,7 +524,8 @@ enum moe_cache_serve_status moe_cache_fusion_serve(const struct ggml_tensor * op
                                                   void * stream,
                                                   struct ggml_tensor * src0_cpy,
                                                   struct ggml_tensor * ids_cpy,
-                                                  struct ggml_tensor * gate_cpy);
+                                                  struct ggml_tensor * gate_cpy,
+                                                  struct ggml_tensor * gate_ids_cpy = nullptr);
 
 enum moe_cache_serve_status moe_cache_fusion_launched(enum moe_cache_serve_status status, int kind);
 

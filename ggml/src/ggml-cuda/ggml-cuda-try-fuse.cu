@@ -1801,13 +1801,15 @@ static bool ggml_cuda_cache_blocks_fusion(ggml_backend_cuda_context * cuda_ctx, 
         // table instead, under the exact `identity` condition the scheduler take-over uses,
         // so the fusion guard and the take-over agree per table (the code's own OPEN 2 invariant).
         const int device = cuda_ctx->device;
-        // gate+up+GLU: one fused kernel reads both lanes, and it seeds the gate lane from the up
-        // table's remap, so BOTH tables must serve or the pair stands down together.
+        // gate+up+GLU: one fused kernel reads both lanes.  It used to seed the gate lane from the
+        // up table's remap, so both tables had to be IDENTITY; the kernel now carries the gate
+        // lane's own remap (gate_ids), so a slot-remapped table serves too (serves_any).  A caller
+        // that cannot carry gate_ids still stands down on divergent remaps inside the redirect.
         if (i + 2 < cgraph->n_nodes &&
                 cgraph->nodes[i + 1]->op == GGML_OP_MUL_MAT_ID &&
                 cgraph->nodes[i + 2]->op == GGML_OP_GLU) {
-            const bool up_ok   = moe_cache_table_serves(node, node->src[0], device);
-            const bool gate_ok = moe_cache_table_serves(cgraph->nodes[i + 1],
+            const bool up_ok   = moe_cache_table_serves_any(node, node->src[0], device);
+            const bool gate_ok = moe_cache_table_serves_any(cgraph->nodes[i + 1],
                                                         cgraph->nodes[i + 1]->src[0], device);
             moe_fuse_trace((int) node->ne[2], !(up_ok && gate_ok), up_ok && gate_ok ? "gate+up+glu" : "gate+up+glu-unserveable");
             return !(up_ok && gate_ok);   // allowed: the plain gate+up+GLU decode fusion
@@ -1860,13 +1862,14 @@ static bool ggml_cuda_cache_blocks_fusion(ggml_backend_cuda_context * cuda_ctx, 
 static bool fuse_serve_routed(ggml_backend_cuda_context * ctx, const ggml_tensor * op,
         const ggml_tensor * src0, const ggml_tensor * gate, const ggml_tensor * ids,
         ggml_cuda_mm_fusion_args_host * args, int kind,
-        ggml_tensor * src0_c, ggml_tensor * ids_c, ggml_tensor * gate_c, bool * stand_down) {
+        ggml_tensor * src0_c, ggml_tensor * ids_c, ggml_tensor * gate_c, bool * stand_down,
+        ggml_tensor * gate_ids_c = nullptr) {
     *stand_down = false;
     if (ids == nullptr) {
         return false;   // a dense matmul: no routed table, so no take-over can be outstanding
     }
     const moe_cache_serve_status serve = moe_cache_fusion_serve(op, src0, gate, ids, ctx->device, ctx->stream(),
-                                                               src0_c, ids_c, gate_c);
+                                                               src0_c, ids_c, gate_c, gate_ids_c);
     moe_cache_fusion_launched(serve, kind);
     if (serve == MOE_CACHE_SERVE_MIXED) {
         *stand_down = true;
@@ -1881,6 +1884,9 @@ static bool fuse_serve_routed(ggml_backend_cuda_context * ctx, const ggml_tensor
     }
     if (gate != nullptr) {
         args->gate = gate_c;
+        if (gate_ids_c != nullptr) {
+            args->gate_ids = gate_ids_c;
+        }
     }
     return true;
 }
@@ -2722,10 +2728,10 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
                     // issue #294: a taken-over routed table's `input_cpy` was never filled, so read the arena
                     // exactly as the per-op chain would (and stand down when only one lane was served).
                     ggml_cuda_mm_fusion_args_host fusion_local = fusion_data;
-                    ggml_tensor src0_c, ids_c, gate_c;
+                    ggml_tensor src0_c, ids_c, gate_c, gate_ids_c;
                     bool stand_down = false;
                     const bool arena = fuse_serve_routed(cuda_ctx, cgraph->nodes[glu_idx], src0, fusion_data.gate, ids,
-                                                         &fusion_local, 5, &src0_c, &ids_c, &gate_c, &stand_down);
+                                                         &fusion_local, 5, &src0_c, &ids_c, &gate_c, &stand_down, &gate_ids_c);
                     if (stand_down) {
                         break;
                     }
@@ -2826,10 +2832,10 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
                 if (ggml_cuda_should_fuse_mul_mat_vec_q(up_n) && (ids != nullptr || !ggml_cuda_rdna3_5_dense_glu_disabled())) {
                     // issue #294: see the MUL_MAT arm above -- a routed lane may live only in the arena.
                     ggml_cuda_mm_fusion_args_host fusion_local = fusion_data;
-                    ggml_tensor src0_c, ids_c, gate_c;
+                    ggml_tensor src0_c, ids_c, gate_c, gate_ids_c;
                     bool stand_down = false;
                     const bool arena = fuse_serve_routed(cuda_ctx, cgraph->nodes[glu_idx], src0, fusion_data.gate, ids,
-                                                         &fusion_local, 5, &src0_c, &ids_c, &gate_c, &stand_down);
+                                                         &fusion_local, 5, &src0_c, &ids_c, &gate_c, &stand_down, &gate_ids_c);
                     if (stand_down) {
                         break;
                     }
@@ -2915,10 +2921,10 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
                 fusion_data.glu_limit = ggml_get_op_params_f32(glu, 3);
 
                 ggml_cuda_mm_fusion_args_host fusion_local = fusion_data;
-                ggml_tensor src0_c, ids_c, gate_c;
+                ggml_tensor src0_c, ids_c, gate_c, gate_ids_c;
                 bool stand_down = false;
                 const bool arena = fuse_serve_routed(cuda_ctx, glu, src0, fusion_data.gate, ids, &fusion_local, 5,
-                                                     &src0_c, &ids_c, &gate_c, &stand_down);
+                                                     &src0_c, &ids_c, &gate_c, &stand_down, &gate_ids_c);
                 if (stand_down) {
                     break;
                 }
@@ -3001,10 +3007,10 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
                 // full expert tables.  Resolve BOTH lanes together: a take-over skips the scheduler copy
                 // per TABLE, so a one-lane redirect would read a lane nobody filled.
                 ggml_cuda_mm_fusion_args_host fusion_local = fusion_data;
-                ggml_tensor src0_c, ids_c, gate_c;
+                ggml_tensor src0_c, ids_c, gate_c, gate_ids_c;
                 bool stand_down = false;
                 const bool arena = fuse_serve_routed(cuda_ctx, glu, src0, fusion_data.gate, ids, &fusion_local, 5,
-                                                     &src0_c, &ids_c, &gate_c, &stand_down);
+                                                     &src0_c, &ids_c, &gate_c, &stand_down, &gate_ids_c);
                 if (stand_down) {
                     break;
                 }

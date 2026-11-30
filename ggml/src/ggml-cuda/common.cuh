@@ -3043,6 +3043,9 @@ bool ggml_cuda_should_fuse_mul_mat(const ggml_tensor * ffn_up,
 struct ggml_cuda_mm_fusion_args_host {
     const ggml_tensor * x_bias = nullptr;
     const ggml_tensor * gate = nullptr;
+    // the gate lane's own routing-id stream when it is served through a different slot remap than
+    // the up lane (nullptr: the gate lane reads the same ids as the up lane)
+    const ggml_tensor * gate_ids = nullptr;
     const ggml_tensor * gate_bias = nullptr;
     const ggml_tensor * x_scale = nullptr;
     const ggml_tensor * gate_scale = nullptr;
@@ -3080,6 +3083,8 @@ struct ggml_cuda_mm_fusion_args_host {
 struct ggml_cuda_mm_fusion_args_device {
     const void * x_bias = nullptr;
     const void * gate = nullptr;
+    const int32_t * gate_ids = nullptr;
+    uint32_t gate_ids_stride = 0;
     const void * gate_bias = nullptr;
     const void * x_scale = nullptr;
     const void * gate_scale = nullptr;

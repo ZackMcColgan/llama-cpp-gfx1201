@@ -265,9 +265,18 @@ static __global__ void mul_mat_vec_q_moe(
     if (!shared_expert && raw_id < 0) {
         return;
     }
+    // The fused gate lane may be served through a DIFFERENT slot remap than the up lane; when the
+    // launch carries its own id stream (fusion.gate_ids), the gate lane resolves through it.  Without
+    // one, the gate lane reads the same ids as the up lane, exactly as before.
+    const int32_t raw_gate_id = shared_expert ? 0
+        : (fusion.gate_ids != nullptr ? fusion.gate_ids[channel_dst + token_idx * fusion.gate_ids_stride] : raw_id);
+    if (!shared_expert && use_gate && raw_gate_id < 0) {
+        return;
+    }
     // The cache serves the routed lane through a materialized slot-remapped id (or the raw id for an
     // identity table); the shared-expert lane reads its own table at channel 0.
-    const uint32_t channel_x_raw = (uint32_t) raw_id;
+    const uint32_t channel_x_raw      = (uint32_t) raw_id;
+    const uint32_t gate_channel_x_raw = (uint32_t) raw_gate_id;
     // Phase 1b/3 UVA cold read.  An id >= n_res_cold is not a VRAM slot but host expert `id - n_res_cold`,
     // read in place from the pinned host alias.  The host geometry (per-expert stride `cold_channel_stride`,
     // per-row stride `cold_row_stride`) is returned by `moe_cache_get_cold`: for an unsplit or contiguous
@@ -277,7 +286,7 @@ static __global__ void mul_mat_vec_q_moe(
     const bool     cold      = !shared_expert && cold_base != nullptr && channel_x_raw >= n_res_cold;
     // The fused gate lane is a SEPARATE expert table with its own host geometry (same raw routing id,
     // but its own slot count and pinned host master), so resolve it independently of the up lane.
-    const bool     gate_cold        = !shared_expert && cold_gate_base != nullptr && channel_x_raw >= cold_gate_n_res;
+    const bool     gate_cold        = !shared_expert && cold_gate_base != nullptr && gate_channel_x_raw >= cold_gate_n_res;
     if constexpr (cold_pass == 1) {
         if (cold || gate_cold) {
             return;
@@ -305,7 +314,7 @@ static __global__ void mul_mat_vec_q_moe(
         }
     }
     const void *   vgate_use        = gate_cold ? cold_gate_base : vgate;
-    const uint32_t gate_channel_x   = shared_expert ? 0u : (gate_cold ? (channel_x_raw - cold_gate_n_res) : channel_x_raw);
+    const uint32_t gate_channel_x   = shared_expert ? 0u : (gate_cold ? (gate_channel_x_raw - cold_gate_n_res) : gate_channel_x_raw);
     const uint32_t gate_channel_x_st = gate_cold ? cold_gate_channel_stride : stride_channel_x;
     const uint32_t gate_row_x_st     = (gate_cold && cold_gate_row_stride != 0) ? cold_gate_row_stride : stride_row_x;
     const uint32_t channel_y = fastmodulo(channel_dst, nchannels_y);
@@ -584,7 +593,7 @@ void mul_mat_vec_q_moe_launch(
     size_t  cold_gate_row_bytes     = 0;
     if (moe_cache_enabled()) {
         (void) moe_cache_get_cold(vx, &cold_base, &n_res_cold, &cold_channel_bytes, &cold_row_bytes);
-        if (cold_base != nullptr && fusion.gate != nullptr) {
+        if (fusion.gate != nullptr) {
             (void) moe_cache_get_cold(fusion.gate, &cold_gate_base, &cold_gate_n_res,
                                       &cold_gate_channel_bytes, &cold_gate_row_bytes);
         }
