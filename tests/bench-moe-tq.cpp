@@ -141,9 +141,13 @@ static std::vector<float> read_tensor(ggml_backend_t backend, ggml_tensor * t) {
 int main(int argc, char ** argv) {
     const char * dump_path = nullptr;
     const char * check_path = nullptr;
+    const char * dump_fold_path = nullptr;
+    const char * check_fold_path = nullptr;
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "--dump-ref") == 0 && i + 1 < argc) dump_path = argv[++i];
         else if (strcmp(argv[i], "--check-ref") == 0 && i + 1 < argc) check_path = argv[++i];
+        else if (strcmp(argv[i], "--dump-fold") == 0 && i + 1 < argc) dump_fold_path = argv[++i];
+        else if (strcmp(argv[i], "--check-fold") == 0 && i + 1 < argc) check_fold_path = argv[++i];
     }
 
     // Stay under 1.5 GiB VRAM; match production free-memory floor.
@@ -204,7 +208,7 @@ int main(int argc, char ** argv) {
     struct Result {
         double up, gate, glu, fused_gu, down;
         int U;
-        std::vector<float> fused_out, down_out;
+        std::vector<float> fused_out, down_out, fold_out;
     };
     Result results[4];
 
@@ -240,6 +244,11 @@ int main(int argc, char ** argv) {
         ggml_tensor * glu_in   = ggml_new_tensor_3d(ctx_g, GGML_TYPE_F32, N_GU, NC, M);
         // g_down: down_out = mul_mat_id(w_down, glu_in, ids)
         ggml_tensor * down_out = ggml_mul_mat_id(ctx_g, w_down, glu_in, ids);
+        // g_fold: scaled_out = mul_mat_id(w_down, glu_in, ids) * w_scale.
+        // The CUDA backend folds this MUL into the matmul epilogue via
+        // x_scale_channel_dst (the production down fold) when the graph runs.
+        ggml_tensor * w_scale    = ggml_new_tensor_3d(ctx_g, GGML_TYPE_F32, 1, NC, M);
+        ggml_tensor * scaled_out = ggml_mul(ctx_g, down_out, w_scale);
         // g_fused_gu: fused_out = swiglu_split(mul_mat_id(w_gate,x,ids), mul_mat_id(w_up,x,ids))
         ggml_tensor * fused_gu = ggml_swiglu_split(ctx_g,
             ggml_mul_mat_id(ctx_g, w_gate, x, ids),
@@ -258,11 +267,20 @@ int main(int argc, char ** argv) {
             return gf;
         };
 
+        {
+            std::vector<float> sv((size_t) NC * M);
+            for (int tok = 0; tok < M; ++tok)
+                for (int ch = 0; ch < NC; ++ch)
+                    sv[ch + tok * NC] = 0.25f + 0.05f * (float) ((ch + 3 * tok) % 7);
+            ggml_backend_tensor_set(w_scale, sv.data(), 0, sv.size() * sizeof(float));
+        }
+
         ggml_cgraph * gf_up    = build(up_out);
         ggml_cgraph * gf_gate  = build(gate_out);
         ggml_cgraph * gf_glu   = build(glu_out);
         ggml_cgraph * gf_down  = build(down_out);
         ggml_cgraph * gf_fused = build(fused_gu);
+        ggml_cgraph * gf_fold  = build(scaled_out);
 
         // Compute gate & up first, copy into the leaf inputs, then compute glu/down.
         // Copies are one-time setup, outside all timing.
@@ -273,6 +291,7 @@ int main(int argc, char ** argv) {
         ggml_backend_graph_compute(backend, gf_glu);
         ggml_backend_tensor_copy(glu_out, glu_in);
         ggml_backend_graph_compute(backend, gf_down);
+        ggml_backend_graph_compute(backend, gf_fold);
 
         results[s].up      = to_48L(time_graph(backend, gf_up));
         results[s].gate    = to_48L(time_graph(backend, gf_gate));
@@ -283,6 +302,9 @@ int main(int argc, char ** argv) {
         if (dump_path || check_path) {
             results[s].fused_out = read_tensor(backend, fused_gu);
             results[s].down_out  = read_tensor(backend, down_out);
+        }
+        if (dump_fold_path || check_fold_path) {
+            results[s].fold_out = read_tensor(backend, scaled_out);
         }
 
         ggml_backend_buffer_free(buf_g);
@@ -338,6 +360,41 @@ int main(int argc, char ** argv) {
         printf("BENCH_MOE_TQ check worst_linf=%.6f\n", worst);
         if (worst >= 1e-2) {
             fprintf(stderr, "FAIL: max_linf >= 1e-2\n");
+            return 1;
+        }
+    }
+
+    if (dump_fold_path) {
+        FILE * f = fopen(dump_fold_path, "wb");
+        if (!f) { fprintf(stderr, "ERROR: cannot open dump-fold path %s\n", dump_fold_path); return 2; }
+        fwrite(&MAGIC, sizeof(uint32_t), 1, f);
+        for (int s = 0; s < 4; ++s) {
+            fwrite(results[s].fold_out.data(), sizeof(float), results[s].fold_out.size(), f);
+        }
+        fclose(f);
+        printf("BENCH_MOE_TQ dump_fold written to %s\n", dump_fold_path);
+    }
+
+    if (check_fold_path) {
+        FILE * f = fopen(check_fold_path, "rb");
+        if (!f) { fprintf(stderr, "ERROR: cannot open check-fold path %s\n", check_fold_path); return 2; }
+        uint32_t magic = 0;
+        fread(&magic, sizeof(uint32_t), 1, f);
+        if (magic != MAGIC) { fprintf(stderr, "ERROR: bad fold magic\n"); fclose(f); return 2; }
+        double worst = 0.0;
+        for (int s = 0; s < 4; ++s) {
+            std::vector<float> ref_fold(results[s].fold_out.size());
+            fread(ref_fold.data(), sizeof(float), ref_fold.size(), f);
+            double d = 0.0;
+            for (size_t i = 0; i < ref_fold.size(); ++i)
+                d = std::max(d, (double) std::fabs(ref_fold[i] - results[s].fold_out[i]));
+            worst = std::max(worst, d);
+            printf("BENCH_MOE_TQ check_fold shape=%-11s max_abs_diff=%.6f\n", SHAPES[s].name, d);
+        }
+        fclose(f);
+        printf("BENCH_MOE_TQ check_fold worst_linf=%.6f\n", worst);
+        if (worst >= 1e-2) {
+            fprintf(stderr, "FAIL: fold max_linf >= 1e-2\n");
             return 1;
         }
     }

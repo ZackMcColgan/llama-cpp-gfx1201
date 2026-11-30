@@ -135,7 +135,8 @@ static __device__ __forceinline__ void moe_grouped_chunk(
         const uint32_t stride_row_x_use, const uint32_t stride_col_dst,
         const uint32_t stride_channel_dst,
         const int blocks_per_row_x, const int rows_valid, const int n_groups,
-        const int it_start, const int kqs, const int row0, const int nrows_x) {
+        const int it_start, const int kqs, const int row0, const int nrows_x,
+        const float * x_scale, const uint32_t nchannels_dst) {
     constexpr int qk = ggml_cuda_type_traits<type>::qk;
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
     constexpr vec_dot_q_cuda_t vec_dot_q_cuda = get_vec_dot_q_cuda(type, true);
@@ -194,7 +195,14 @@ static __device__ __forceinline__ void moe_grouped_chunk(
                 // (channel, token) re-decoded here instead of being kept live
                 // across the accumulation loop (register pressure).
                 const int32_t packed = grp_pairs[off + p0 + k];
-                dst_ptr[(uint32_t) (packed >> 8) * stride_channel_dst + (uint32_t) (packed & 0xff) * stride_col_dst + row0 + i] = tmp[k][i];
+                float out = tmp[k][i];
+                if (x_scale != nullptr) {
+                    // Down-fold routing weight, indexed exactly as the plain
+                    // kernel: x_scale[channel_dst + token_idx * nchannels_dst]
+                    // with (packed >> 8) = channel, (packed & 0xff) = token.
+                    out *= x_scale[(uint32_t) (packed >> 8) + (uint32_t) (packed & 0xff) * nchannels_dst];
+                }
+                dst_ptr[(uint32_t) (packed >> 8) * stride_channel_dst + (uint32_t) (packed & 0xff) * stride_col_dst + row0 + i] = out;
             }
         }
     }
@@ -213,7 +221,8 @@ static __global__ void mul_mat_vec_q_moe_grouped(
         const uint32_t stride_row_x, const uint32_t stride_col_y, const uint32_t stride_col_dst,
         const uint32_t stride_channel_x, const uint32_t stride_channel_y, const uint32_t stride_channel_dst,
         const void * cold_base, const uint32_t n_res_cold,
-        const uint32_t cold_channel_stride, const uint32_t cold_row_stride) {
+        const uint32_t cold_channel_stride, const uint32_t cold_row_stride,
+        const float * x_scale, const uint32_t nchannels_dst) {
     const int32_t g = (int32_t) blockIdx.y;
     if (g >= *d_ngrp) {
         return;
@@ -262,8 +271,8 @@ static __global__ void mul_mat_vec_q_moe_grouped(
             const int32_t p_end = (p0 + 2 < cnt) ? (p0 + 2) : cnt;
             const int32_t np = p_end - p0;
             switch (np) {
-                case 1: moe_grouped_chunk<type, c_rows_per_block, 1>(vx_use, vy_ptr, grp_pairs, off, p0, nchannels_y, stride_channel_y, stride_col_y, dst_ptr, kbx_offset, stride_row_x_use, stride_col_dst, stride_channel_dst, blocks_per_row_x, rows_valid, n_groups, threadIdx.x / (qi / vdr), kqs, row0, (int) nrows_x); break;
-                default: moe_grouped_chunk<type, c_rows_per_block, 2>(vx_use, vy_ptr, grp_pairs, off, p0, nchannels_y, stride_channel_y, stride_col_y, dst_ptr, kbx_offset, stride_row_x_use, stride_col_dst, stride_channel_dst, blocks_per_row_x, rows_valid, n_groups, threadIdx.x / (qi / vdr), kqs, row0, (int) nrows_x); break;
+                case 1: moe_grouped_chunk<type, c_rows_per_block, 1>(vx_use, vy_ptr, grp_pairs, off, p0, nchannels_y, stride_channel_y, stride_col_y, dst_ptr, kbx_offset, stride_row_x_use, stride_col_dst, stride_channel_dst, blocks_per_row_x, rows_valid, n_groups, threadIdx.x / (qi / vdr), kqs, row0, (int) nrows_x, x_scale, nchannels_dst); break;
+                default: moe_grouped_chunk<type, c_rows_per_block, 2>(vx_use, vy_ptr, grp_pairs, off, p0, nchannels_y, stride_channel_y, stride_col_y, dst_ptr, kbx_offset, stride_row_x_use, stride_col_dst, stride_channel_dst, blocks_per_row_x, rows_valid, n_groups, threadIdx.x / (qi / vdr), kqs, row0, (int) nrows_x, x_scale, nchannels_dst); break;
             }
         }
         return;
@@ -299,7 +308,11 @@ static __global__ void mul_mat_vec_q_moe_grouped(
                     tmp[k][i] = warp_reduce_sum<warp_size>(tmp[k][i]);
                 }
                 if (threadIdx.x < (uint32_t) c_rows_per_block && (c_rows_per_block == 1 || (uint32_t) (row0 + threadIdx.x) < nrows_x)) {
-                    dst_ptr[chs[k] * stride_channel_dst + toks[k] * stride_col_dst + row0 + threadIdx.x] = tmp[k][threadIdx.x];
+                    float out = tmp[k][threadIdx.x];
+                    if (x_scale != nullptr) {
+                        out *= x_scale[chs[k] + toks[k] * nchannels_dst];
+                    }
+                    dst_ptr[chs[k] * stride_channel_dst + toks[k] * stride_col_dst + row0 + threadIdx.x] = out;
                 }
             }
         }
@@ -822,7 +835,18 @@ void mul_mat_vec_q_moe_launch(
         const char * e = getenv("GGML_CUDA_MOE_VERIFY_GROUPED");
         return e == nullptr || atoi(e) != 0;
     }();
-    const bool grouped_wanted = verify_grouped_on && !has_fusion && ncols_dst > 1 && ncols_dst <= 8 &&
+    // Step 1 (Spark Lever 4): the down fold's per-(channel, token) routing
+    // scale is the one fusion grouped verify can serve (a single writeback
+    // multiply). Every other fusion field still excludes grouped. Kill
+    // switch: GGML_CUDA_MOE_VERIFY_GROUPED_SCALE=0 restores !has_fusion.
+    static const bool verify_grouped_scale_on = [] {
+        const char * e = getenv("GGML_CUDA_MOE_VERIFY_GROUPED_SCALE");
+        return e == nullptr || atoi(e) != 0;
+    }();
+    const bool grouped_fusion_ok = fusion.gate == nullptr && fusion.x_bias == nullptr && fusion.gate_bias == nullptr &&
+                                   fusion.gate_scale == nullptr && fusion.red_dst == nullptr && fusion.shared_up == nullptr &&
+                                   (fusion.x_scale == nullptr || (fusion.x_scale_channel_dst && verify_grouped_scale_on));
+    const bool grouped_wanted = verify_grouped_on && grouped_fusion_ok && ncols_dst > 1 && ncols_dst <= 8 &&
                                 nchannels_dst * ncols_dst <= 256 && dev >= 0 && dev < GGML_CUDA_MAX_DEVICES;
     if (grouped_wanted) {
         moe_verify_plan_buf_t * pb = moe_verify_plan_ensure(dev, moe_stream_capturing(stream));
@@ -845,7 +869,8 @@ void mul_mat_vec_q_moe_launch(
                 ncols_x, nchannels_y, nrows_x,
                 stride_row_x, stride_col_y, stride_col_dst,
                 stride_channel_x, stride_channel_y, stride_channel_dst,
-                cold_base, (uint32_t) n_res_cold, cold_channel_stride, cold_row_stride);
+                cold_base, (uint32_t) n_res_cold, cold_channel_stride, cold_row_stride,
+                fusion.x_scale_channel_dst ? (const float *) fusion.x_scale : nullptr, (uint32_t) nchannels_dst);
             return;
         }
         // Plan buffers unavailable (capture in progress or alloc failure): fall through to
