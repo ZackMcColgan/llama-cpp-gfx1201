@@ -5,6 +5,7 @@
 
 #include "ggml.h"
 #include "ggml-alloc.h"
+#include "ggml-backend.h"
 #include "llama-arch.h"
 #include "llama-graph.h"
 #include "llama-impl.h"
@@ -24,6 +25,8 @@
 #include <algorithm>
 #include <cinttypes>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <stdexcept>
@@ -4790,6 +4793,73 @@ void llama_context::sched_graph_realloc(ggml_backend_sched_t sched, ggml_cgraph 
             lctx->n_reallocs_same, lctx->n_reallocs_diff);
 }
 
+// WO-01 diagnostic: per-graph tensor-output hash manifest.
+// When MOE_DIAG_DUMP_DIR is set, after each graph compute we copy every computed node's output
+// to host and write one manifest line per node (graph order): name, shape, dtype, FNV-1a hash of
+// the raw bytes. Comparing two launches' manifests locates the FIRST tensor that diverges.
+// Tensors larger than 64 MiB are skipped (pathological prefill logits) and recorded as SKIPPED.
+static uint64_t diag_fnv1a(const uint8_t * data, size_t n) {
+    uint64_t h = 14695981039346656037ULL;
+    for (size_t i = 0; i < n; ++i) {
+        h ^= (uint64_t) data[i];
+        h *= 10995386447755521005ULL;
+    }
+    return h;
+}
+
+// WO-01 diagnostic: per-graph tensor-output hash manifest.
+// When MOE_DIAG_DUMP_DIR is set, after each graph compute we copy every computed node's output
+// to host and write one manifest line per node (graph order): name, shape, dtype, FNV-1a hash of
+// the raw bytes. Comparing two launches' manifests locates the FIRST tensor that diverges.
+// Tensors larger than 64 MiB are skipped (pathological prefill logits) and recorded as SKIPPED.
+static void diag_dump_manifest(ggml_cgraph * gf) {
+    const char * dir = getenv("MOE_DIAG_DUMP_DIR");
+    if (dir == nullptr || dir[0] == '\0') {
+        return;
+    }
+
+    // one file per launch (env MOE_DIAG_TAG, default "run"), one manifest section per graph compute
+    const char * tag = getenv("MOE_DIAG_TAG");
+    if (tag == nullptr || tag[0] == '\0') {
+        tag = "run";
+    }
+
+    static int64_t diag_graph_seq = 0;
+    const int64_t seq = diag_graph_seq++;
+
+    std::string path = std::string(dir) + "/" + tag + ".manifest";
+    FILE * f = fopen(path.c_str(), "a");
+    if (f == nullptr) {
+        LLAMA_LOG_ERROR("diag_dump_manifest: cannot open %s\n", path.c_str());
+        return;
+    }
+
+    fprintf(f, "=== graph seq=%lld nodes=%d ===\n", (long long) seq, ggml_graph_n_nodes(gf));
+
+    const size_t skip_bytes = 64u * 1024u * 1024u;
+    for (int i = 0; i < ggml_graph_n_nodes(gf); ++i) {
+        ggml_tensor * t = ggml_graph_node(gf, i);
+        const size_t nbytes = ggml_nbytes(t);
+        if (nbytes == 0) {
+            continue;
+        }
+        if (nbytes > skip_bytes) {
+            fprintf(f, "%04d SKIP %s nelem=%lld bytes=%zu\n", i, t->name,
+                    (long long) ggml_nelements(t), nbytes);
+            continue;
+        }
+        std::vector<uint8_t> buf(nbytes);
+        ggml_backend_tensor_get(t, buf.data(), 0, nbytes);
+        uint64_t h = diag_fnv1a(buf.data(), nbytes);
+        fprintf(f, "%04d %s shape=[%lld,%lld,%lld,%lld] type=%d hash=%016llx\n",
+                i, t->name,
+                (long long) t->ne[0], (long long) t->ne[1], (long long) t->ne[2], (long long) t->ne[3],
+                (int) t->type, (unsigned long long) h);
+    }
+
+    fclose(f);
+}
+
 ggml_status llama_context::graph_compute(
             ggml_cgraph * gf,
                    bool   batched) {
@@ -4816,6 +4886,7 @@ ggml_status llama_context::graph_compute(
 
     // fprintf(stderr, "splits: %d\n", ggml_backend_sched_get_n_splits(sched));
 
+    diag_dump_manifest(gf);
     return status;
 }
 
