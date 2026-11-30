@@ -271,6 +271,8 @@ struct table_t {
     bool                      adapt_in_flight = false;
     bool                      adapt_queued    = false;
     int64_t                   adapt_due_step  = 0;   // ema_steps when pass-end last queued this table (P2-1)
+    bool                      adapt_prep_stepped = false;   // P2-1b: prep advanced ema_steps this pass; pass end must not advance it again
+    std::vector<uint32_t>     adapt_heat_prev;              // P2-1b: heat_dec reading at the last arena step (the step's delta source)
 
     // Prefill residency snapshot (PRS): a small device copy of
     // `expert_slot` (-1 = not resident) consumed ONLY by the prefill staging kernel.  It is rebuilt from
@@ -5291,7 +5293,8 @@ moe_cache_alias access_locked(table_t & t, int32_t expert, void * stream,
     int32_t victim = -1;   // arena resident evicted by this miss (also fetched into the pool: additive)
     if ((int) t.expert_slot.size() < t.slots) {
         for (int s = 0; s < t.slots; s++) {
-            if (t.slot_expert[s] < 0) { slot = s; break; }
+            if (t.slot_expert[s] < 0 &&
+                !(s < (int) t.adapt_slot_busy.size() && t.adapt_slot_busy[s])) { slot = s; break; }
         }
     }
     if (slot < 0) {
@@ -5299,6 +5302,7 @@ moe_cache_alias access_locked(table_t & t, int32_t expert, void * stream,
         for (int s = 0; s < t.slots; s++) {
             const int32_t e = t.slot_expert[s];
             if (e < 0 || is_protected(e)) { continue; }
+            if (s < (int) t.adapt_slot_busy.size() && t.adapt_slot_busy[s]) { continue; }   // P2-1b: an adaptation victim; its overwrite may be outstanding
             if (victim < 0 || t.count[e] < t.count[victim] ||
                 (t.count[e] == t.count[victim] && t.last[e] < t.last[victim])) {
                 victim = e;
@@ -12571,7 +12575,8 @@ static bool pf_in_place_locked(table_t & t, int table, const ggml_tensor * weigh
         // and when it does not hold the table declines and keeps the scheduler's copy.
         std::vector<int> pick;   // free slots, landing slots, then reclaimable residents
         for (int s = 0; s < t.slots; s++) {
-            if (t.slot_expert[(size_t) s] < 0) {
+            if (t.slot_expert[(size_t) s] < 0 &&
+                !(s < (int) t.adapt_slot_busy.size() && t.adapt_slot_busy[(size_t) s])) {
                 pick.push_back(s);
             }
         }
@@ -12583,7 +12588,8 @@ static bool pf_in_place_locked(table_t & t, int table, const ggml_tensor * weigh
             // landing churn a routed expert's slot was recycled mid-pass -- measured as prefill-logit KLD
             // 0.1157 / same-top-p 87.3 % on 35B-A3B `-lme 16` (PPL 5.82 -> 6.30) while every greedy-text arm
             // stayed identical.  That is exactly the class `gate-prefill-logits.sh` exists to catch.
-            if (e >= 0 && t.slot_land[(size_t) s] != 0 && used[(size_t) e] == 0) {
+            if (e >= 0 && t.slot_land[(size_t) s] != 0 && used[(size_t) e] == 0 &&
+                !(s < (int) t.adapt_slot_busy.size() && t.adapt_slot_busy[(size_t) s])) {
                 pick.push_back(s);
             }
         }
@@ -12598,6 +12604,9 @@ static bool pf_in_place_locked(table_t & t, int table, const ggml_tensor * weigh
                 }
                 if (t.slot_land[(size_t) s] != 0) {
                     continue;   // already picked
+                }
+                if (s < (int) t.adapt_slot_busy.size() && t.adapt_slot_busy[(size_t) s]) {
+                    continue;   // P2-1b: an adaptation victim; its overwrite may be outstanding
                 }
                 reclaim.push_back(s);
             }
@@ -13366,7 +13375,7 @@ static int64_t g_devremap_declined = 0;
 static bool    g_adapt_async       = true;
 static float   g_adapt_decay       = 0.97f;
 static int     g_adapt_swaps       = 160;
-static int     g_adapt_every       = 1;
+static int     g_adapt_every       = 4;   // P2-1b: the adopted design's dampening default (was 1)
 static int64_t g_adapt_rounds      = 0;
 static int64_t g_adapt_swaps_done  = 0;
 // P2-1: adaptation runs in CYCLES.  moe_cache_pass_end opens one cycle per completed pass (never
@@ -13379,9 +13388,19 @@ static bool    g_adapt_cycle_active   = false;   // guarded by g_adapt_q_mu
 static int     g_adapt_cycle_budget   = 0;       // guarded by g_adapt_q_mu
 static int64_t g_adapt_cycles         = 0;       // cycles that queued at least one swap
 
+// P2-1b: a cycle's work is chosen at QUEUE time (adapt_pass_end_locked): each chosen victim is
+// unmapped and its slot marked busy before the queue is published, so no later pass can hand
+// the slot to a kernel while the worker's overwrite is outstanding.  The queue therefore
+// carries concrete swaps, not table ids.
+struct adapt_work_t {
+    int     table;
+    int32_t cand;
+    int32_t slot;
+};
+
 static std::mutex              g_adapt_q_mu;
 static std::condition_variable g_adapt_cv;
-static std::deque<int>         g_adapt_queue;
+static std::deque<adapt_work_t> g_adapt_queue;
 static std::thread             g_adapt_thread;
 static bool                    g_adapt_stop = false;
 static cudaStream_t            g_adapt_streams[GGML_CUDA_MAX_DEVICES] = {};
@@ -13483,109 +13502,124 @@ static bool adapt_collect_plan_locked(table_t & t, adapt_plan_t & plan) {
     return true;
 }
 
-// Execute ONE planned swap on the table's adapt stream.  The caller has already waited on the
-// table's compute_ev, so the copy can never land while a compute kernel still reads the slot
-// (the pre-P2-1 race: the event was recorded BEFORE the step's kernels were even enqueued).
+// P2-1b: undo a queued swap whose copy could not run (or whose world moved first): the victim
+// keeps its slot.  The victim was unmapped at queue time, so the restore is a map write, never
+// a copy -- on the paths that call this before any copy was attempted the slot's bytes were
+// never touched (audit finding 4b: the old code erased the victim BEFORE the copy and orphaned
+// the slot when the copy or the event record failed).
+static void adapt_restore_victim_locked(table_t & t, int32_t slot) {
+    for (auto it = t.adapt_pending.begin(); it != t.adapt_pending.end(); ++it) {
+        if (it->slot != slot) {
+            continue;
+        }
+        const int32_t ve = it->victim;
+        if (ve >= 0 && slot < (int) t.slot_expert.size() && t.slot_expert[(size_t) slot] == ve &&
+            t.expert_slot.find(ve) == t.expert_slot.end()) {
+            t.expert_slot[ve] = slot;
+        }
+        t.adapt_pending.erase(it);
+        if (slot >= 0 && slot < (int) t.adapt_slot_busy.size()) {
+            t.adapt_slot_busy[(size_t) slot] = 0;
+        }
+        t.slot_dirty = true;
+        return;
+    }
+}
+
+// Execute ONE queued swap on the table's adapt stream.  The victim was already unmapped and
+// its slot marked busy at queue time (adapt_pass_end_locked), and the caller has waited on the
+// table's compute_ev, so the copy can never land while a compute kernel still reads the slot.
+// A failure restores the victim's mapping untouched (adapt_restore_victim_locked): the slot is
+// never left orphaned (audit finding 4b).
 static bool adapt_execute_swap_locked(table_t & t, cudaStream_t as, host_pool_t * pool,
                                       int32_t ce, int32_t slot) {
     expert_src_t hsrc;
     const char * why = nullptr;
     if (!expert_host_src(t, ce, pool, /*allow_empty_fill*/ true, &hsrc, &why)) {
+        adapt_restore_victim_locked(t, slot);
         return false;
     }
-    const int32_t ve = t.slot_expert[(size_t) slot];
-    if (ve >= 0) {
-        t.expert_slot.erase(ve);
-        t.slot_expert[(size_t) slot] = -1;
-        t.evictions++;
-        t.slot_dirty = true;
-    }
-    t.adapt_slot_busy[(size_t) slot] = 1;
     char * dst = (char *) t.arena + (size_t) slot * t.expert_bytes;
     const cudaError_t err = copy_slot_from_src(t, dst, hsrc, as);
     expert_src_done(t, pool, hsrc, as, /*retire*/ false);
     if (err != cudaSuccess) {
-        t.adapt_slot_busy[(size_t) slot] = 0;
+        // A failed copy may be partially enqueued on the adapt stream: drain it before the
+        // victim becomes readable again (the worker thread may block; the main thread never does).
+        (void) cudaStreamSynchronize(as);
+        adapt_restore_victim_locked(t, slot);
         return false;
     }
-    t.adapt_pending.push_back({ slot, ce, ve });
     return true;
 }
 
-// One adaptation cycle: the tables moe_cache_pass_end queued for one completed pass, ranked
-// against each other by gain.  Caller holds g_mutex.  Returns the number of swaps queued.
-static int adapt_run_cycle_locked(const std::vector<int> & ids, int budget) {
-    struct proposal_t {
-        float   gain;
-        int     table;
-        int32_t cand;
-        int32_t slot;
-    };
-    std::vector<proposal_t>  props;
-    std::vector<adapt_plan_t> plans(g_tables.size());
-    int64_t n_cand = 0;
-    for (int id : ids) {
-        if (id < 0 || id >= (int) g_tables.size()) {
-            continue;
-        }
-        table_t & t = g_tables[(size_t) id];
-        if (!adapt_collect_plan_locked(t, plans[(size_t) id])) {
-            continue;
-        }
-        const adapt_plan_t & p = plans[(size_t) id];
-        for (size_t i = 0; i < p.cand.size(); i++) {
-            const float cu = p.cand[i].first;
-            const float vu = p.vict[i].first;
-            if (vu > -1e8f && cu < vu + 1.5f) {
-                break;   // pairs are gain-ordered within a table: the rest are worse
-            }
-            props.push_back({ cu - vu, id, p.cand[i].second, p.vict[i].second });
-            n_cand++;
-        }
-    }
-    std::sort(props.begin(), props.end(),
-              [](const proposal_t & a, const proposal_t & b) { return a.gain > b.gain; });
-    const int cap = std::min<int>(budget, (int) props.size());
-
+// One adaptation cycle: execute the swaps moe_cache_pass_end selected and queued for one
+// completed pass.  Caller holds g_mutex.  Returns the number of swaps copied.
+static int adapt_run_cycle_locked(const std::vector<adapt_work_t> & items, int budget) {
     std::vector<char> waited(g_tables.size(), 0);
-    std::vector<char> touched(g_tables.size(), 0);
+    std::vector<char> copied(g_tables.size(), 0);
     int n_done = 0;
-    for (int i = 0; i < cap; i++) {
-        const proposal_t & pr = props[(size_t) i];
-        table_t & t = g_tables[(size_t) pr.table];
-        if (t.adapt_slot_busy[(size_t) pr.slot] || t.expert_slot.find(pr.cand) != t.expert_slot.end()) {
-            continue;   // the world moved since the plan: skip, never force
+    for (const adapt_work_t & w : items) {
+        if (w.table < 0 || w.table >= (int) g_tables.size()) {
+            continue;
+        }
+        table_t & t = g_tables[(size_t) w.table];
+        // The world may have moved since queue time (a device sync or stand-down clears the
+        // marks and the pending record): execute only an item whose selection state is still
+        // exactly as published.
+        bool    live = t.arena != nullptr && w.slot >= 0 && w.slot < t.slots &&
+                       w.slot < (int) t.slot_expert.size() &&
+                       w.slot < (int) t.adapt_slot_busy.size() && t.adapt_slot_busy[(size_t) w.slot];
+        int32_t ve   = -1;
+        if (live) {
+            live = false;
+            for (const auto & sw : t.adapt_pending) {
+                if (sw.slot == w.slot && sw.cand == w.cand) {
+                    ve   = sw.victim;
+                    live = t.slot_expert[(size_t) w.slot] == ve;
+                    break;
+                }
+            }
+        }
+        if (!live) {
+            continue;
+        }
+        if (t.expert_slot.find(w.cand) != t.expert_slot.end()) {
+            adapt_restore_victim_locked(t, w.slot);   // demand filled the candidate elsewhere
+            continue;
         }
         device_guard dg(t.device);
         cudaStream_t as = adapt_stream_for_device_locked(t.device);
         if (as == nullptr || t.adapt_ev == nullptr) {
+            adapt_restore_victim_locked(t, w.slot);
             continue;
         }
-        if (!waited[(size_t) pr.table]) {
-            waited[(size_t) pr.table] = 1;
+        if (!waited[(size_t) w.table]) {
+            waited[(size_t) w.table] = 1;
             if (t.compute_ev != nullptr) {
+                // The table's CURRENT event: pass end re-records it at every pass end, so this
+                // wait covers every pass up to the most recent one -- not just the pass that
+                // queued the cycle (audit finding 1).
                 (void) cudaStreamWaitEvent(as, t.compute_ev, 0);
             }
         }
         host_pool_t * pool = table_pool_locked(t);
-        if (adapt_execute_swap_locked(t, as, pool, pr.cand, pr.slot)) {
-            touched[(size_t) pr.table] = 1;
+        if (adapt_execute_swap_locked(t, as, pool, w.cand, w.slot)) {
+            copied[(size_t) w.table] = 1;
             n_done++;
         }
     }
-    for (int id : ids) {
-        if (id < 0 || id >= (int) g_tables.size() || !touched[(size_t) id]) {
+    for (size_t id = 0; id < g_tables.size(); id++) {
+        if (!copied[id]) {
             continue;
         }
-        table_t & t = g_tables[(size_t) id];
+        table_t & t = g_tables[id];
         device_guard dg(t.device);
         cudaStream_t as = adapt_stream_for_device_locked(t.device);
-        if (as != nullptr && cudaEventRecord(t.adapt_ev, as) == cudaSuccess) {
-            t.adapt_in_flight = true;
-        } else {
+        if (as != nullptr && cudaEventRecord(t.adapt_ev, as) != cudaSuccess) {
             (void) cudaGetLastError();
-            t.adapt_pending.clear();
-            std::fill(t.adapt_slot_busy.begin(), t.adapt_slot_busy.end(), 0);
+            // The copies must be known-complete before a later commit may publish them: drain
+            // the adapt stream here instead (the worker may block; the main thread never does).
+            (void) cudaStreamSynchronize(as);
         }
     }
     if (n_done > 0) {
@@ -13594,15 +13628,15 @@ static int adapt_run_cycle_locked(const std::vector<int> & ids, int budget) {
         g_adapt_swaps_done += n_done;
     }
     if (g_adapt_trace) {
-        GGML_LOG_INFO("%s: adapt cycle: %lld candidate(s) across %zu table(s), budget %d, %d swap(s) queued\n",
-                      __func__, (long long) n_cand, ids.size(), budget, n_done);
+        GGML_LOG_INFO("%s: adapt cycle: %zu item(s) selected, budget %d, %d swap(s) queued\n",
+                      __func__, items.size(), budget, n_done);
     }
     return n_done;
 }
 
 static void adapt_worker_loop() {
     for (;;) {
-        std::vector<int> ids;
+        std::vector<adapt_work_t> items;
         int budget = 0;
         {
             std::unique_lock<std::mutex> qlk(g_adapt_q_mu);
@@ -13610,31 +13644,28 @@ static void adapt_worker_loop() {
             if (g_adapt_stop && g_adapt_queue.empty()) {
                 return;
             }
-            // P2-1: drain the whole cycle (table ids up to the -2 sentinel) so its swaps
-            // share the one budget moe_cache_pass_end fixed for it.
+            // P2-1b: drain the whole cycle moe_cache_pass_end queued.  g_adapt_cycle_active is
+            // NOT cleared here (audit finding 2): it clears only after the cycle has executed,
+            // so a later pass can never open -- and spend -- a second cycle on top of this one.
             while (!g_adapt_queue.empty()) {
-                const int id = g_adapt_queue.front();
+                items.push_back(g_adapt_queue.front());
                 g_adapt_queue.pop_front();
-                if (id == -2) {
-                    break;
-                }
-                if (id >= 0) {
-                    ids.push_back(id);
+            }
+            budget = g_adapt_cycle_budget;
+        }
+        if (!items.empty()) {
+            std::lock_guard<std::mutex> lock(g_mutex);
+            for (const adapt_work_t & w : items) {
+                if (w.table >= 0 && w.table < (int) g_tables.size()) {
+                    g_tables[(size_t) w.table].adapt_queued = false;
                 }
             }
-            budget               = g_adapt_cycle_budget;
+            adapt_run_cycle_locked(items, budget);
+        }
+        {
+            std::lock_guard<std::mutex> qlk(g_adapt_q_mu);
             g_adapt_cycle_active = false;
         }
-        if (ids.empty()) {
-            continue;
-        }
-        std::lock_guard<std::mutex> lock(g_mutex);
-        for (int id : ids) {
-            if (id >= 0 && id < (int) g_tables.size()) {
-                g_tables[(size_t) id].adapt_queued = false;
-            }
-        }
-        adapt_run_cycle_locked(ids, budget);
     }
 }
 
@@ -13667,6 +13698,116 @@ static void adapt_stop_worker() {
     }
 }
 
+// P2-1b: the budget a cycle may spend -- the explicit MOE_ADAPT_SWAPS when set, else the
+// residency formula.  One definition, used by the pass-end queueing AND the exit census, so
+// the census can never print a number the queueing did not enforce (audit finding 4a:
+// report_locked used to print the raw g_adapt_swaps default, 160, while cycles capped at 32).
+static int adapt_effective_budget_locked(int device) {
+    if (g_adapt_swaps_explicit) {
+        return g_adapt_swaps;
+    }
+    int64_t slots   = 0;
+    int64_t experts = 0;
+    for (const table_t & t : g_tables) {
+        if ((device < 0 || t.device == device) && t.arena != nullptr && t.slots > 0 &&
+            t.n_experts > 0 && !t.identity) {
+            slots   += t.slots;
+            experts += t.n_experts;
+        }
+    }
+    if (experts <= 0) {
+        return 0;
+    }
+    const double r = (double) slots / (double) experts;
+    return (r < 0.10) ? 16 : (r < 0.25) ? 32 : 96;
+}
+
+// P2-1b: finalize a table's outstanding adaptation swaps whose copies have completed on the
+// adapt stream.  Extracted from devremap_prep_locked (its step 0) so moe_cache_pass_end can
+// run it too: on a configuration the device remap never serves, prep never runs and the
+// commit must still land, or the table would stay in-flight (and its slots busy) for the
+// rest of the run.  Caller holds g_mutex and the table's device context.
+static void adapt_commit_locked(table_t & t) {
+    if (!t.adapt_in_flight || t.adapt_ev == nullptr) {
+        return;
+    }
+    if (cudaEventQuery(t.adapt_ev) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return;
+    }
+    for (const auto & sw : t.adapt_pending) {
+        if (sw.slot >= 0 && sw.slot < t.slots) {
+            t.slot_expert[(size_t) sw.slot] = sw.cand;
+            t.expert_slot[sw.cand] = sw.slot;
+            if (sw.slot < (int) t.adapt_slot_busy.size()) {
+                t.adapt_slot_busy[(size_t) sw.slot] = 0;
+            }
+            if (sw.slot < (int) t.slot_prov.size()) { t.slot_prov[(size_t) sw.slot] = 0; }
+            if (sw.slot < (int) t.slot_land.size()) { t.slot_land[(size_t) sw.slot] = 0; }
+            t.fills++;
+            g_acc_fills++;
+            g_fill_bytes += (int64_t) t.expert_bytes;
+            t.slot_dirty = true;
+        }
+    }
+    t.adapt_pending.clear();
+    t.adapt_in_flight = false;
+}
+
+// P2-1b: the arena path's half of the adaptation clock.  devremap_prep_locked advances
+// t.ema_steps from the device-remap lag batch -- a path a pageable-master / complement-pool
+// configuration never takes (devremap_prep_locked is only entered behind
+// devremap_ok_locked's cold-source predicate), so for a table prep did not serve this pass
+// the step advances HERE, at pass end.  The step mirrors prep's own EMA maintenance --
+// decay the whole vector by g_adapt_decay, then add this pass's routings -- fed from
+// t.heat_dec, the decode-band routing tally moe_cache_update_host maintains for every
+// routed expert, resident or not (cumulative, so the step adds the delta since the last
+// step, kept in t.adapt_heat_prev).  The units matter: adapt_collect_plan_locked pairs
+// candidates and victims on ema_usage and the cycle hysteresis needs cu >= vu + 1.5 on
+// that one scale, which only works for a decayed routing RATE -- with lifetime counts
+// the pairing is inert on this path, because residency already is the lifetime-heat
+// equilibrium (heat-seeded, demand-filled), so no non-resident's lifetime count can
+// clear a resident's.  The serve path's own counters cannot supply the signal either:
+// t.count tracks residency, and t.ghost is an admission counter -- it resets on every
+// fill and, under touch admission, an expert is admitted at the touch threshold, so
+// between passes ghost only ever reads 0 or 1.  When the heat tally is off, the
+// count/ghost snapshot below remains as a degraded fallback.  INVARIANT: per step
+// window (256 pass ends), a table's step advance comes from exactly one site -- prep
+// (which sets adapt_prep_stepped, consumed at the next pass end) or this function at
+// the window boundary -- never both.
+static void adapt_arena_step_locked(table_t & t) {
+    if (t.n_experts <= 0) {
+        return;
+    }
+    if ((int) t.ema_usage.size() != t.n_experts) {
+        t.ema_usage.assign((size_t) t.n_experts, 0.0f);
+    }
+    if ((int) t.heat_dec.size() == t.n_experts) {
+        if ((int) t.adapt_heat_prev.size() != t.n_experts) {
+            t.adapt_heat_prev = t.heat_dec;   // first step: no delta yet; the EMA builds from here
+        }
+        for (int32_t e = 0; e < t.n_experts; e++) {
+            const uint32_t cur  = t.heat_dec[(size_t) e];
+            const uint32_t prev = t.adapt_heat_prev[(size_t) e];
+            const float    d    = cur >= prev ? (float) (cur - prev) : 0.0f;
+            t.adapt_heat_prev[(size_t) e] = cur;
+            t.ema_usage[(size_t) e]       = t.ema_usage[(size_t) e] * g_adapt_decay + d;
+        }
+    } else {
+        for (int32_t e = 0; e < t.n_experts; e++) {
+            const bool resident = t.expert_slot.find(e) != t.expert_slot.end();
+            int64_t    c        = 0;
+            if (resident) {
+                if (e < (int32_t) t.count.size()) { c = t.count[(size_t) e]; }
+            } else {
+                if (e < (int32_t) t.ghost.size()) { c = t.ghost[(size_t) e]; }
+            }
+            t.ema_usage[(size_t) e] = (float) c;
+        }
+    }
+    t.ema_steps++;
+}
+
 namespace {
 
 // P2-1: moe_cache_pass_end's adaptation half (declared in the file's main anonymous namespace;
@@ -13676,6 +13817,13 @@ namespace {
 // coming cycle strictly after the reads of the pass that produced the routing.  The pre-P2-1
 // code recorded the event inside devremap_prep_locked -- before the step's kernels were even
 // enqueued -- and queued on every single step, ungated by MOE_ADAPT_EVERY.
+//
+// P2-1b: the pass-end prerequisites no longer depend on devremap_prep_locked, which is only
+// entered behind devremap_ok_locked's cold-source predicate (a pinned/UVA-readable master or
+// a COVERING host pool).  The arenafix configuration has neither (pageable GGUF master, a
+// 41 %-coverage complement pool), so prep never ran there and neither prerequisite was ever
+// produced: t.compute_ev is created below, for every arena table, and t.ema_steps advances
+// here for every arena table prep did not serve (adapt_arena_step_locked).
 static void adapt_pass_end_locked(int device, void * stream) {
     if (!g_adapt_async || stream == nullptr || !g_sized) {
         return;
@@ -13686,34 +13834,58 @@ static void adapt_pass_end_locked(int device, void * stream) {
         return;   // a capture pass enqueues no real work: nothing to order against
     }
     (void) cudaGetLastError();
+    device_guard dg(device);
+    const cudaStream_t s = (cudaStream_t) stream;
+    // P2-1b: the arena step's cadence.  The demand tally moves only on eager passes (a
+    // graph-replayed pass runs no host code), so stepping every pass would integrate a
+    // ~zero delta and let the decay erase it between eager passes; the step runs once
+    // per 256 pass ends and integrates the whole window's delta instead.
+    static int64_t s_step_tick = 0;
+    const bool     step_now    = ((++s_step_tick) % 256) == 0;
+    // Pass-end upkeep for this device's arena tables, before any new cycle is opened:
+    // (1) commit swaps whose copies completed (the prep step-0 commit, hoisted here so it
+    //     lands on configurations prep never serves);
+    // (2) keep the ordering event of every table with work outstanding CURRENT -- the worker
+    //     waits on t.compute_ev at execution time, and the event only covers the passes it
+    //     was recorded after, so recording it at every pass end is what makes the wait cover
+    //     pass N+1 and later, not just the queueing pass (audit finding 1);
+    // (3) create the two adaptation events for arena tables that lack them -- pass end is
+    //     the safe creation point: once per table, outside graph capture (checked above)
+    //     and off the per-node hot path;
+    // (4) advance the adaptation clock for tables prep did not serve this pass.
+    for (table_t & t : g_tables) {
+        if (t.device != device || t.arena == nullptr || t.slots <= 0 || t.identity) {
+            continue;
+        }
+        adapt_commit_locked(t);
+        if ((t.adapt_in_flight || t.adapt_queued) && t.compute_ev != nullptr) {
+            (void) cudaEventRecord(t.compute_ev, s);
+        }
+        if (t.compute_ev == nullptr &&
+            cudaEventCreateWithFlags(&t.compute_ev, cudaEventDisableTiming) != cudaSuccess) {
+            (void) cudaGetLastError();
+        }
+        if (t.adapt_ev == nullptr &&
+            cudaEventCreateWithFlags(&t.adapt_ev, cudaEventDisableTiming) != cudaSuccess) {
+            (void) cudaGetLastError();
+        }
+        if (t.adapt_prep_stepped) {
+            t.adapt_prep_stepped = false;
+        } else if (step_now && !t.fill_failed) {
+            adapt_arena_step_locked(t);
+        }
+    }
     {
         std::lock_guard<std::mutex> qlk(g_adapt_q_mu);
         if (g_adapt_cycle_active) {
             return;   // one cycle at a time: due tables keep accumulating EMA until it drains
         }
     }
-    int budget = 0;
-    if (g_adapt_swaps_explicit) {
-        budget = g_adapt_swaps;   // MOE_ADAPT_SWAPS now means the GLOBAL per-cycle budget
-    } else {
-        int64_t slots = 0;
-        int64_t experts = 0;
-        for (const table_t & t : g_tables) {
-            if (t.device == device && t.arena != nullptr && t.slots > 0 && t.n_experts > 0 && !t.identity) {
-                slots   += t.slots;
-                experts += t.n_experts;
-            }
-        }
-        if (experts > 0) {
-            const double r = (double) slots / (double) experts;
-            budget = (r < 0.10) ? 16 : (r < 0.25) ? 32 : 96;
-        }
-    }
+    const int budget = adapt_effective_budget_locked(device);
     if (budget <= 0) {
         return;
     }
     const int every = std::max(1, g_adapt_every);
-    device_guard dg(device);
     std::vector<int> due;
     for (int i = 0; i < (int) g_tables.size(); i++) {
         table_t & t = g_tables[(size_t) i];
@@ -13724,28 +13896,91 @@ static void adapt_pass_end_locked(int device, void * stream) {
         if (t.ema_steps - t.adapt_due_step < every) {
             continue;
         }
-        (void) cudaEventRecord(t.compute_ev, (cudaStream_t) stream);
+        (void) cudaEventRecord(t.compute_ev, s);
         t.adapt_due_step = t.ema_steps;
-        t.adapt_queued   = true;
         due.push_back(i);
     }
     if (due.empty()) {
         return;
     }
+    // The cycle's swaps are CHOSEN HERE, at queue time, not in the worker: each chosen victim
+    // is unmapped and its slot marked busy before the queue is published (and before g_mutex
+    // is released at the end of moe_cache_pass_end), so the next pass's serve path can never
+    // hand the slot to a kernel while the worker's overwrite is outstanding (audit finding 1).
+    // The victim stays named in t.slot_expert until the commit, so every slot scan that keys
+    // off it still sees an occupied slot; the busy mark is what the slot WRITERS consult.
+    struct proposal_t {
+        float   gain;
+        int     table;
+        int32_t cand;
+        int32_t slot;
+    };
+    std::vector<proposal_t>   props;
+    std::vector<adapt_plan_t> plans(g_tables.size());
+    int64_t n_cand = 0;
+    for (int id : due) {
+        table_t & t = g_tables[(size_t) id];
+        if (!adapt_collect_plan_locked(t, plans[(size_t) id])) {
+            continue;
+        }
+        const adapt_plan_t & p = plans[(size_t) id];
+        for (size_t i = 0; i < p.cand.size(); i++) {
+            const float cu = p.cand[i].first;
+            const float vu = p.vict[i].first;
+            if (vu > -1e8f && cu < vu + 1.5f) {
+                break;   // pairs are gain-ordered within a table: the rest are worse
+            }
+            props.push_back({ cu - vu, id, p.cand[i].second, p.vict[i].second });
+            n_cand++;
+        }
+    }
+    std::sort(props.begin(), props.end(),
+              [](const proposal_t & a, const proposal_t & b) { return a.gain > b.gain; });
+    const int cap = std::min<int>(budget, (int) props.size());
+    if (cap <= 0) {
+        return;
+    }
+    std::vector<adapt_work_t> items;
+    for (int i = 0; i < cap; i++) {
+        const proposal_t & pr = props[(size_t) i];
+        table_t & t = g_tables[(size_t) pr.table];
+        if (pr.slot < 0 || pr.slot >= (int) t.adapt_slot_busy.size() ||
+            t.adapt_slot_busy[(size_t) pr.slot]) {
+            continue;   // the world moved since the plan: skip, never force
+        }
+        if (t.expert_slot.find(pr.cand) != t.expert_slot.end()) {
+            continue;   // became resident since the plan
+        }
+        const int32_t ve = (pr.slot < (int) t.slot_expert.size()) ? t.slot_expert[(size_t) pr.slot] : -1;
+        if (ve >= 0) {
+            t.expert_slot.erase(ve);
+            t.evictions++;
+        }
+        t.adapt_slot_busy[(size_t) pr.slot] = 1;
+        t.adapt_pending.push_back({ pr.slot, pr.cand, ve });
+        t.slot_dirty = true;
+        t.adapt_in_flight = true;
+        items.push_back({ pr.table, pr.cand, pr.slot });
+    }
+    if (items.empty()) {
+        return;
+    }
+    for (const adapt_work_t & w : items) {
+        g_tables[(size_t) w.table].adapt_queued = true;
+    }
     adapt_ensure_worker_started();
     {
         std::lock_guard<std::mutex> qlk(g_adapt_q_mu);
-        g_adapt_cycle_budget = budget;
+        g_adapt_cycle_budget = (int) items.size();
         g_adapt_cycle_active = true;
-        for (int id : due) {
-            g_adapt_queue.push_back(id);
+        for (const adapt_work_t & w : items) {
+            g_adapt_queue.push_back(w);
         }
-        g_adapt_queue.push_back(-2);
     }
     g_adapt_cv.notify_one();
     if (g_adapt_trace) {
-        GGML_LOG_INFO("%s: adapt pass-end: %zu table(s) due, cycle budget %d (every=%d, decay=%.3f)\n",
-                      __func__, due.size(), budget, g_adapt_every, (double) g_adapt_decay);
+        GGML_LOG_INFO("%s: adapt pass-end: %zu table(s) due, %lld candidate(s), %zu swap(s) queued, cycle budget %d (every=%d, decay=%.3f)\n",
+                      __func__, due.size(), (long long) n_cand, items.size(), budget, g_adapt_every, (double) g_adapt_decay);
     }
 }
 
@@ -13777,8 +14012,10 @@ static bool devremap_alloc_locked(table_t & t) {
         cudaHostGetDevicePointer((void **) &t.dr_lag_dev, t.dr_lag_host, 0) != cudaSuccess ||
         cudaEventCreateWithFlags(&t.dr_map_ev, cudaEventDisableTiming) != cudaSuccess ||
         cudaEventCreateWithFlags(&t.dr_lag_ev, cudaEventDisableTiming) != cudaSuccess ||
-        cudaEventCreateWithFlags(&t.adapt_ev, cudaEventDisableTiming) != cudaSuccess ||
-        cudaEventCreateWithFlags(&t.compute_ev, cudaEventDisableTiming) != cudaSuccess) {
+        (t.adapt_ev   == nullptr && cudaEventCreateWithFlags(&t.adapt_ev,   cudaEventDisableTiming) != cudaSuccess) ||
+        (t.compute_ev == nullptr && cudaEventCreateWithFlags(&t.compute_ev, cudaEventDisableTiming) != cudaSuccess)) {
+        // P2-1b: the two adaptation events may already exist (pass end creates them for arena
+        // tables); recreating one would leak the handle and orphan the worker's wait on it.
         (void) cudaGetLastError();
         devremap_free_locked(t);
         t.dr_failed = true;
@@ -13819,30 +14056,10 @@ static bool devremap_prep_locked(table_t & t, int table_id, void * stream) {
     const cudaStream_t s = (cudaStream_t) stream;
     if (g_adapt_async) {
         adapt_ensure_worker_started();
-        // 0. Commit any completed out-of-band adapt swaps (non-blocking).
-        if (t.adapt_in_flight && t.adapt_ev != nullptr) {
-            if (cudaEventQuery(t.adapt_ev) == cudaSuccess) {
-                for (const auto & sw : t.adapt_pending) {
-                    if (sw.slot >= 0 && sw.slot < t.slots) {
-                        t.slot_expert[(size_t) sw.slot] = sw.cand;
-                        t.expert_slot[sw.cand] = sw.slot;
-                        if (sw.slot < (int) t.adapt_slot_busy.size()) {
-                            t.adapt_slot_busy[(size_t) sw.slot] = 0;
-                        }
-                        if (sw.slot < (int) t.slot_prov.size()) { t.slot_prov[(size_t) sw.slot] = 0; }
-                        if (sw.slot < (int) t.slot_land.size()) { t.slot_land[(size_t) sw.slot] = 0; }
-                        t.fills++;
-                        g_acc_fills++;
-                        g_fill_bytes += (int64_t) t.expert_bytes;
-                        t.slot_dirty = true;
-                    }
-                }
-                t.adapt_pending.clear();
-                t.adapt_in_flight = false;
-            } else {
-                (void) cudaGetLastError();
-            }
-        }
+        // 0. Commit any completed out-of-band adapt swaps (non-blocking).  The commit body is
+        // adapt_commit_locked (P2-1b): moe_cache_pass_end runs it too, for configurations
+        // this prep path never serves.
+        adapt_commit_locked(t);
     }
     // 1. The residency policy on the previous call's routing (never block: not back yet = skip this call's policy).
     if (t.dr_lag_n > 0) {
@@ -13896,6 +14113,7 @@ static bool devremap_prep_locked(table_t & t, int table_id, void * stream) {
                 }
             }
             t.ema_steps++;
+            t.adapt_prep_stepped = true;   // P2-1b: pass end must not advance this table again
             if (g_adapt_every <= 1 || (t.ema_steps % g_adapt_every) == 0) {
                 for (float & u : t.ema_usage) {
                     u *= g_adapt_decay;
@@ -15056,7 +15274,7 @@ static void report_locked() {
     if (g_adapt_async && (g_adapt_rounds > 0 || g_adapt_swaps_done > 0)) {
         GGML_LOG_INFO("%s: async adapt: %lld round(s), %lld swap(s) (decay=%.3f, budget=%d, every=%d)\n",
                       __func__, (long long) g_adapt_rounds, (long long) g_adapt_swaps_done,
-                      (double) g_adapt_decay, g_adapt_swaps, g_adapt_every);
+                      (double) g_adapt_decay, adapt_effective_budget_locked(-1), g_adapt_every);
         GGML_LOG_INFO("%s: async adapt cycles: %lld cycle(s) with swaps (budget is per-cycle and global since P2-1)\n",
                       __func__, (long long) g_adapt_cycles);
     }
