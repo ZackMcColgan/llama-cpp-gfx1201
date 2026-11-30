@@ -711,6 +711,50 @@ void mul_mat_vec_q_moe_launch(
                             fusion.x_scale != nullptr || fusion.gate_scale != nullptr || fusion.x_scale_channel_dst ||
                             fusion.red_dst != nullptr;
 
+    // Verify-batch expert deduplication (T = 2..8, unfused): reads each distinct expert once.
+    // Decided BEFORE staging: when the grouped path takes the op, staging never begins (its
+    // copies would be redundant across the tokens sharing an expert; the grouped kernel reads
+    // cold experts once per group through the UVA seam instead).
+    static const bool verify_grouped_on = [] {
+        const char * e = getenv("GGML_CUDA_MOE_VERIFY_GROUPED");
+        return e == nullptr || atoi(e) != 0;
+    }();
+    const bool grouped_wanted = verify_grouped_on && !has_fusion && ncols_dst > 1 && ncols_dst <= 8 &&
+                                nchannels_dst * ncols_dst <= 256 && dev >= 0 && dev < GGML_CUDA_MAX_DEVICES;
+    if (grouped_wanted) {
+        moe_verify_plan_buf_t * pb = moe_verify_plan_ensure(dev, moe_stream_capturing(stream));
+        if (pb != nullptr) {
+            moe_verify_dedup_plan_kernel<<<1, 32, 0, stream>>>(
+                ids, (uint32_t) nchannels_dst, ncols_dst, ids_stride,
+                pb->d_expert, pb->d_offset, pb->d_count, pb->d_pairs, pb->d_ngrp);
+            dim3 g_nums((nrows_x + rpb - 1) / rpb, (uint32_t) nchannels_dst * ncols_dst);
+            const dim3 g_dims(warp_size, 1);
+            if (ggml_cuda_grid_stall_pad(g_nums, g_dims, "mul_mat_vec_q_moe_grouped")) {
+                g_nums.x++;   // the kernel returns for row0 >= nrows_x
+            }
+            const ggml_cuda_kernel_launch_params g_params(g_nums, g_dims, 0, stream);
+            const auto launch_grp = [&](auto rpb_c) {
+                constexpr int RPB = decltype(rpb_c)::value;
+                ggml_cuda_kernel_launch(mul_mat_vec_q_moe_grouped<type, RPB>, g_params,
+                    vx, vy, dst, pb->d_expert, pb->d_offset, pb->d_count, pb->d_pairs, pb->d_ngrp,
+                    ncols_x, nchannels_y, nrows_x,
+                    stride_row_x, stride_col_y, stride_col_dst,
+                    stride_channel_x, stride_channel_y, stride_channel_dst,
+                    cold_base, (uint32_t) n_res_cold, cold_channel_stride, cold_row_stride);
+            };
+            switch (rpb) {
+                case 2:  launch_grp(std::integral_constant<int, 2>{});  break;
+                case 4:  launch_grp(std::integral_constant<int, 4>{});  break;
+                case 8:  launch_grp(std::integral_constant<int, 8>{});  break;
+                case 16: launch_grp(std::integral_constant<int, 16>{}); break;
+                default: launch_grp(std::integral_constant<int, 2>{});  break;
+            }
+            return;
+        }
+        // Plan buffers unavailable (capture in progress or alloc failure): fall through to
+        // the staging evaluation and the plain launch, unchanged.
+    }
+
     // RDNA2: rows side by side in the kernel's K loop (see mul_mat_vec_q_moe).  GGML_CUDA_MOE_ROWS_ABREAST=0: off.
     static const bool rows_abreast_on = [] { const char * e = getenv("GGML_CUDA_MOE_ROWS_ABREAST"); return e == nullptr || atoi(e) != 0; }();
     ggml_cuda_mm_fusion_args_device fusion_k = fusion;
@@ -760,44 +804,6 @@ void mul_mat_vec_q_moe_launch(
             }
         }
     };
-    // Verify-batch expert deduplication (T = 2..8, unfused, non-staged): reads each distinct expert once
-    static const bool verify_grouped_on = [] {
-        const char * e = getenv("GGML_CUDA_MOE_VERIFY_GROUPED");
-        return e == nullptr || atoi(e) != 0;
-    }();
-    if (verify_grouped_on && !has_fusion && !use_stage && ncols_dst > 1 && ncols_dst <= 8 &&
-            nchannels_dst * ncols_dst <= 256 && dev >= 0 && dev < GGML_CUDA_MAX_DEVICES) {
-        moe_verify_plan_buf_t * pb = moe_verify_plan_ensure(dev, moe_stream_capturing(stream));
-        if (pb != nullptr) {
-            moe_verify_dedup_plan_kernel<<<1, 32, 0, stream>>>(
-                ids, (uint32_t) nchannels_dst, ncols_dst, ids_stride,
-                pb->d_expert, pb->d_offset, pb->d_count, pb->d_pairs, pb->d_ngrp);
-            dim3 g_nums((nrows_x + rpb - 1) / rpb, (uint32_t) nchannels_dst * ncols_dst);
-            const dim3 g_dims(warp_size, 1);
-            if (ggml_cuda_grid_stall_pad(g_nums, g_dims, "mul_mat_vec_q_moe_grouped")) {
-                g_nums.x++;   // the kernel returns for row0 >= nrows_x
-            }
-            const ggml_cuda_kernel_launch_params g_params(g_nums, g_dims, 0, stream);
-            const auto launch_grp = [&](auto rpb_c) {
-                constexpr int RPB = decltype(rpb_c)::value;
-                ggml_cuda_kernel_launch(mul_mat_vec_q_moe_grouped<type, RPB>, g_params,
-                    vx, vy, dst, pb->d_expert, pb->d_offset, pb->d_count, pb->d_pairs, pb->d_ngrp,
-                    ncols_x, nchannels_y, nrows_x,
-                    stride_row_x, stride_col_y, stride_col_dst,
-                    stride_channel_x, stride_channel_y, stride_channel_dst,
-                    cold_base, (uint32_t) n_res_cold, cold_channel_stride, cold_row_stride);
-            };
-            switch (rpb) {
-                case 2:  launch_grp(std::integral_constant<int, 2>{});  break;
-                case 4:  launch_grp(std::integral_constant<int, 4>{});  break;
-                case 8:  launch_grp(std::integral_constant<int, 8>{});  break;
-                case 16: launch_grp(std::integral_constant<int, 16>{}); break;
-                default: launch_grp(std::integral_constant<int, 2>{});  break;
-            }
-            return;
-        }
-    }
-
     switch (rpb) {
         case 2:  launch_rpb(std::integral_constant<int, 2>{});  break;
         case 4:  launch_rpb(std::integral_constant<int, 4>{});  break;
