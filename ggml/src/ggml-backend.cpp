@@ -1663,6 +1663,11 @@ struct ggml_backend_sched {
     int n_prefetched;
     int prefetch_split;     // the split that reads the prefetched inputs
     int prefetch_backend_id; // the backend that copies them
+
+    // reusable pinned host buffer for MoE routing ids D2H readback (GGML_MOE_COALESCE_SPLITS)
+    ggml_backend_buffer_t      ids_pinned_buf;
+    ggml_backend_buffer_type_t ids_pinned_buft;
+    size_t                     ids_pinned_size;
 };
 
 #define hash_id(tensor) ggml_hash_find_or_insert(&sched->hash_set, tensor)
@@ -1971,6 +1976,40 @@ static bool sched_moe_dup_split(void) {
         return e == nullptr || atoi(e) != 0;
     }();
     return on;
+}
+
+// Opt-in layer-coalesced splits, hoisted CPU input sync, and pinned ids D2H buffer (default 0 = off).
+static bool sched_moe_coalesce_splits(void) {
+    static const bool on = [] {
+        const char * e = GGML_ENV_STR("GGML_MOE_COALESCE_SPLITS");
+        return e != nullptr && atoi(e) != 0;
+    }();
+    return on;
+}
+
+static bool sched_moe_cpu_split_on(void) {
+    static const bool on = [] {
+        const char * e = GGML_ENV_STR("GGML_MOE_CPU_SPLIT");
+        return e != nullptr && atoi(e) != 0;
+    }();
+    return on;
+}
+
+static bool sched_moe_coalesce_ids_ok(const struct ggml_tensor * ids) {
+    if (ids == nullptr || ids->type != GGML_TYPE_I32) {
+        return false;
+    }
+    if (ids->ne[0] <= 0 || ids->ne[1] <= 0 || ids->ne[2] != 1 || ids->ne[3] != 1) {
+        return false;
+    }
+    return ids->nb[0] == sizeof(int32_t) && ids->nb[1] == (size_t) ids->ne[0] * sizeof(int32_t);
+}
+
+static bool sched_moe_coalesce_backend_ok(ggml_backend_t backend) {
+    if (backend == nullptr || sched_moe_cpu_split_on()) {
+        return false;
+    }
+    return ggml_backend_dev_type(ggml_backend_get_device(backend)) != GGML_BACKEND_DEVICE_TYPE_META;
 }
 
 static int moe_name_layer(const struct ggml_tensor * t) {
@@ -2332,6 +2371,8 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
         // Used to keep the gate/up/down (and the GLU between them) of ONE layer in one split - see the
         // `need_new_split` suppression below.
         int cur_moe_layer = -1;
+        const struct ggml_tensor * cur_moe_ids = NULL;
+        const bool moe_coalesce_on = sched_moe_coalesce_splits();
         for (; i < graph->n_nodes; i++) {
             struct ggml_tensor * node = graph->nodes[i];
 
@@ -2353,6 +2394,7 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
             // `MOE_EXPERT_CACHE_MIB=0` (streamed) arm of 35B-A3B Q8_0 reads different text from the
             // arena arm, while r327 -- which has this condition -- reads one text on both.
             int  next_moe_layer = -1;
+            const struct ggml_tensor * next_moe_ids = NULL;
             if (node_backend_id == cur_backend_id && split->n_inputs > 0) {
                 for (int j = 0; j < GGML_MAX_SRC; j++) {
                     struct ggml_tensor * src = node->src[j];
@@ -2378,6 +2420,16 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
                                 ggml_backend_offload_op(sched->backends[cur_backend_id], node);
                             if (cache_op) {
                                 const int L = moe_name_layer(src);
+                                const struct ggml_tensor * ids_root = NULL;
+                                const bool coalesce_op = moe_coalesce_on &&
+                                    sched_moe_coalesce_backend_ok(sched->backends[cur_backend_id]) &&
+                                    sched_moe_coalesce_ids_ok(node->src[2]);
+                                if (coalesce_op) {
+                                    ids_root = node->src[2];
+                                    while (ids_root->view_src != NULL) {
+                                        ids_root = ids_root->view_src;
+                                    }
+                                }
                                 // Fold (r96, PR #186): a second `MUL_MAT_ID` consumer of the expert weights
                                 // this split already stages (qwen4exp's full-row MTP export tail next to the
                                 // gathered logits tail) starts a split of its own.  The re-registration path
@@ -2397,9 +2449,12 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
                                         }
                                     }
                                 }
-                                if (!(cur_moe_layer >= 0 && L == cur_moe_layer) || staged_here) {
+                                const bool same_layer = cur_moe_layer >= 0 && L == cur_moe_layer;
+                                const bool same_ids   = coalesce_op && cur_moe_ids != NULL && ids_root == cur_moe_ids;
+                                if (!(same_layer || same_ids) || staged_here) {
                                     need_new_split  = true;   // first routed op of a new layer, or a re-stage
                                     next_moe_layer  = L;
+                                    next_moe_ids    = ids_root;
                                 }
                             } else {
                                 need_new_split = true;
@@ -2432,6 +2487,11 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
                         if (graph->nodes[k] == ids_root) {
                             need_new_split = true;
                             next_moe_layer = L;
+                            if (moe_coalesce_on &&
+                                sched_moe_coalesce_backend_ok(sched->backends[cur_backend_id]) &&
+                                sched_moe_coalesce_ids_ok(node->src[2])) {
+                                next_moe_ids = ids_root;
+                            }
                             break;
                         }
                     }
@@ -2457,6 +2517,7 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
                 split->n_inputs = 0;
                 cur_backend_id = node_backend_id;
                 cur_moe_layer = next_moe_layer;   // -1 unless this split starts at a routed op
+                cur_moe_ids   = next_moe_ids;
             }
 
             // find inputs that are not on the same backend
@@ -3404,8 +3465,37 @@ static bool ggml_backend_sched_is_host_weight(const struct ggml_tensor * t) {
 struct ggml_backend_sched_copy_state {
     ggml_tensor * prev_ids_tensor = nullptr;
     std::vector<int32_t> ids;
+    const int32_t * ids_ptr = nullptr;
     std::vector<ggml_bitset_t> used_ids;
+    uint32_t synced_input_backends = 0;
 };
+
+static int32_t * sched_moe_ids_pinned_ptr(ggml_backend_sched_t sched, ggml_backend_t ids_backend, size_t nbytes) {
+    if (ids_backend == NULL || ids_backend->device == NULL || nbytes == 0) {
+        return nullptr;
+    }
+    ggml_backend_buffer_type_t buft = ggml_backend_dev_host_buffer_type(ids_backend->device);
+    if (buft == NULL) {
+        return nullptr;
+    }
+    if (sched->ids_pinned_buf == NULL || sched->ids_pinned_buft != buft || sched->ids_pinned_size < nbytes) {
+        if (sched->ids_pinned_buf != NULL) {
+            ggml_backend_buffer_free(sched->ids_pinned_buf);
+            sched->ids_pinned_buf  = NULL;
+            sched->ids_pinned_buft = NULL;
+            sched->ids_pinned_size = 0;
+        }
+        const size_t alloc_size = std::max<size_t>(nbytes, 4096);
+        ggml_backend_buffer_t buf = ggml_backend_buft_alloc_buffer(buft, alloc_size);
+        if (buf == NULL) {
+            return nullptr;
+        }
+        sched->ids_pinned_buf  = buf;
+        sched->ids_pinned_buft = buft;
+        sched->ids_pinned_size = alloc_size;
+    }
+    return (int32_t *) ggml_backend_buffer_get_base(sched->ids_pinned_buf);
+}
 
 // Copy one split input to the split backend.  Expert inputs of a host-resident routed
 // table are handled here (staging hand-off, the MoE expert cache take-over/gather/update,
@@ -3634,11 +3724,28 @@ static void ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
             // host master, not the device `input_cpy`) does not pay it: on `-sm tensor` that
             // sync is a full meta synchronize (~1.5 ms/op when the pipeline is not drained).
             const int64_t prof_ids_t0 = g_sched_prof_mode ? ggml_time_us() : 0;
-            ggml_backend_synchronize(input_backend);
+            const bool coalesce_on = sched_moe_coalesce_splits() &&
+                sched_moe_coalesce_backend_ok(split_backend) &&
+                sched_moe_coalesce_ids_ok(ids_tensor);
+            const int input_backend_id = coalesce_on ? ggml_backend_sched_backend_id(sched, input_backend) : -1;
+            const bool need_input_sync = !coalesce_on || input_backend_id < 0 || input_backend_id >= 32 ||
+                (st.synced_input_backends & (1u << input_backend_id)) == 0;
+            if (need_input_sync) {
+                ggml_backend_synchronize(input_backend);
+                if (coalesce_on && input_backend_id >= 0 && input_backend_id < 32) {
+                    st.synced_input_backends |= (1u << input_backend_id);
+                }
+            }
             if (ids_tensor != prev_ids_tensor) {
-                ids.resize(ggml_nbytes(ids_tensor) / sizeof(int32_t));
-                ggml_backend_tensor_get_async(ids_backend, ids_tensor, ids.data(), 0, ggml_nbytes(ids_tensor));
+                const size_t ids_bytes = ggml_nbytes(ids_tensor);
+                int32_t * ids_dst = coalesce_on ? sched_moe_ids_pinned_ptr(sched, ids_backend, ids_bytes) : nullptr;
+                if (ids_dst == nullptr) {
+                    ids.resize(ids_bytes / sizeof(int32_t));
+                    ids_dst = ids.data();
+                }
+                ggml_backend_tensor_get_async(ids_backend, ids_tensor, ids_dst, 0, ids_bytes);
                 ggml_backend_synchronize(ids_backend);
+                st.ids_ptr = ids_dst;
                 if (prof_ids_t0) {
                     g_sched_prof_ids_sync_us.fetch_add(ggml_time_us() - prof_ids_t0, std::memory_order_relaxed);
                 }
@@ -3648,7 +3755,7 @@ static void ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
                 used_ids.resize(ggml_bitset_size(n_expert));
                 for (int64_t i1 = 0; i1 < ids_tensor->ne[1]; i1++) {
                     for (int64_t i0 = 0; i0 < ids_tensor->ne[0]; i0++) {
-                        int32_t id = ids[i1 * ids_tensor->nb[1]/sizeof(int32_t) + i0 * ids_tensor->nb[0]/sizeof(int32_t)];
+                        int32_t id = st.ids_ptr[i1 * ids_tensor->nb[1]/sizeof(int32_t) + i0 * ids_tensor->nb[0]/sizeof(int32_t)];
                         GGML_ASSERT(id >= 0 && id < n_expert);
                         ggml_bitset_set(used_ids.data(), id);
                     }
@@ -3665,7 +3772,7 @@ static void ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
             // MOE_EXPERT_CACHE_MIB is set.
             if (split_backend->iface.moe_cache_update != NULL) {
                 const bool took = split_backend->iface.moe_cache_update(
-                        split_backend, input, input_cpy, ids.data(),
+                        split_backend, input, input_cpy, st.ids_ptr,
                         ids_tensor->ne[0], ids_tensor->ne[1],
                         ids_tensor->nb[0], ids_tensor->nb[1], 0, -1, nullptr, 0);
                 if (took) {
@@ -4117,6 +4224,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         // after the copies above, which may read host memory reused by the copies of the next split
         // before the weights, whose copy callback may queue large uploads
         ggml_backend_sched_prefetch_inputs(sched, split_id);
+        st.synced_input_backends = 0;
         for (int input_id = 0; input_id < split->n_inputs; input_id++) {
             struct ggml_tensor * input = split->inputs[input_id];
             // D10: upstream's "do not upload an input that is not read" now gates the host-weight pass too,
@@ -4381,6 +4489,10 @@ void ggml_backend_sched_free(ggml_backend_sched_t sched) {
             ggml_backend_event_free(sched->stage_done_ev[b][s]);
             ggml_backend_event_free(sched->stage_free_ev[b][s]);
         }
+    }
+    if (sched->ids_pinned_buf != NULL) {
+        ggml_backend_buffer_free(sched->ids_pinned_buf);
+        sched->ids_pinned_buf = NULL;
     }
     ggml_gallocr_free(sched->galloc);
     ggml_free(sched->ctx);
