@@ -319,6 +319,11 @@ bool ggml_backend_cuda_moe_cache_remap(ggml_backend_t backend, const ggml_tensor
     return moe_cache_remap_dev(weight, weight_cpy, ids, ctx->stream(), ctx->device, check_only);
 }
 
+bool ggml_backend_cuda_moe_cache_ingraph_ok(ggml_backend_t backend, const ggml_tensor * weight, int64_t n_used, int64_t n_tok) {
+    ggml_backend_cuda_context * ctx = (ggml_backend_cuda_context *) backend->context;
+    return moe_cache_ingraph_ok(weight, n_used, n_tok, ctx->device);
+}
+
 // --fit / memory-breakdown accounting for the FA prefill staging arena (block 15).  The arena is a
 // raw device allocation outside the compute-graph reserve, so `llama_get_memory_breakdown` (and
 // therefore --fit) cannot see it and can under-provision a deep prefill.  `bound` returns the

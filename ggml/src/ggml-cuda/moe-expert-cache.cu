@@ -366,6 +366,7 @@ struct table_t {
     bool        dr_pool_ok  = false;
     const void * dr_last_ids    = nullptr;   // routing buffer and stream of the last take-over: a sibling joins a launch
     void *       dr_last_stream = nullptr;   // only when both match, so a launch never touches another context's table
+    int64_t      ingraph_pass_n = 0;         // n_used*n_tok armed by moe_cache_ingraph_prep_graph for this pass
 
     // Out-of-band async cache adaptation (EMA usage + background copy on adapt_stream)
     struct adapt_swap_t {
@@ -1155,6 +1156,12 @@ int64_t                             g_cold_admits     = 0;  // misses served col
 int64_t                             g_touch           = 2;  // `admit=touch`: uses since last resident before a fill is allowed
 int64_t                             g_takeover        = 0;
 int64_t                             g_decline_all     = 0;
+// In-graph device remap (GGML_MOE_INGRAPH_LAYERS=N): collapse scheduler splits for layers [0, N).
+int                                 g_ingraph_layers      = 0;
+bool                                g_ingraph_lag         = true;
+int64_t                             g_ingraph_preps       = 0;
+int64_t                             g_ingraph_remaps      = 0;
+int64_t                             g_ingraph_lag_updates = 0;
 // r362 (issue #368): the per-LAYER stand-down / re-arm tally.  `MOE_EXPERT_CACHE_TABLES=1` prints it with
 // the per-layer residency map at exit, so "which tables stood down in THIS run" is a reading rather than a
 // question: the eviction and re-arm messages carry only counts, and a state that differs run to run differs
@@ -1946,6 +1953,11 @@ void parse_env() {
     // only a re-touch is admitted, so one-shot experts stop churning the arena - which raises `h` as
     // well as cutting transferred bytes.
     g_admit = env_int("MOE_EXPERT_CACHE_ADMIT", 2);
+    g_ingraph_layers = env_int("GGML_MOE_INGRAPH_LAYERS", 0);
+    if (g_ingraph_layers < 0) {
+        g_ingraph_layers = 0;
+    }
+    g_ingraph_lag = env_int("GGML_MOE_INGRAPH_LAG", 1) != 0;
     // ON by default (2026-11-06, maintainer's decision): safe in every cell measured -- +7.5 % single-stream,
     // +1.8/-0.9/+0.3 % at npl 1/4/8 -- and `MOE_HOST_POOL_SINK=0` is the kill switch.
     g_pool_sink = env_int("MOE_HOST_POOL_SINK", 1) != 0;
@@ -3246,10 +3258,38 @@ static int pool_clamp_slots_to_ram(int slots, size_t host_bytes, int64_t planned
     if (pool_ram_cap_locked() <= 0) {
         return slots;   // no MemAvailable (non-Linux, or unreadable): keep the configured size
     }
+    // In-graph remap layers need full 512/512 pinned pool coverage so dr_map_dev has no holes.
+    if (g_ingraph_layers > 0 && t.layer >= 0 && t.layer < g_ingraph_layers && !table_cold_ok(t)) {
+        const int64_t full_bytes = (int64_t) t.n_experts * (int64_t) host_bytes;
+        const int64_t spare_ig   = g_pool_ram_cap - g_pool_ram_used;
+        if (full_bytes > 0 && full_bytes <= spare_ig) {
+            g_pool_ram_used += full_bytes;
+            return t.n_experts;
+        }
+    }
     // Decide the proportional scale once, from the process-wide plan vs the process-wide ceiling.
     if (g_pool_ram_scale < 0.0) {
-        if (planned_total > 0 && planned_total > g_pool_ram_cap) {
-            g_pool_ram_scale = (double) g_pool_ram_cap / (double) planned_total;
+        int64_t eff_cap     = g_pool_ram_cap;
+        int64_t eff_planned = planned_total;
+        if (g_ingraph_layers > 0) {
+            int64_t ig_full = 0;
+            std::set<const void *> ig_hosts;
+            for (const table_t & tt : g_tables) {
+                if (tt.src_known && tt.host != nullptr && tt.layer >= 0 && tt.layer < g_ingraph_layers &&
+                    !table_cold_ok(tt) && ig_hosts.insert(tt.host).second) {
+                    ig_full += (int64_t) tt.n_experts * (int64_t) tt.host_bytes;
+                }
+            }
+            if (ig_full > 0 && ig_full < eff_cap) {
+                eff_cap -= ig_full;
+                const int64_t ig_plan = g_pool_total_bytes > 0 ? 0 : (ig_full * g_pool_frac) / 100;
+                if (eff_planned > ig_plan) {
+                    eff_planned -= ig_plan;
+                }
+            }
+        }
+        if (eff_planned > 0 && eff_planned > eff_cap) {
+            g_pool_ram_scale = (double) eff_cap / (double) eff_planned;
             if (g_pool_ram_scale > 1.0) {
                 g_pool_ram_scale = 1.0;
             }
@@ -3258,8 +3298,8 @@ static int pool_clamp_slots_to_ram(int slots, size_t host_bytes, int64_t planned
                           "starving the tables that register last (MOE_HOST_POOL_FRAC is a percentage of the "
                           "model's HOST EXPERT SET, not of RAM; lower it, or raise MOE_HOST_POOL_RAM_PCT, to "
                           "size this deliberately)\n",
-                          __func__, (double) planned_total / (1024.0 * 1024.0),
-                          (double) g_pool_ram_cap / (1024.0 * 1024.0), g_pool_ram_pct, g_pool_ram_scale);
+                          __func__, (double) eff_planned / (1024.0 * 1024.0),
+                          (double) eff_cap / (1024.0 * 1024.0), g_pool_ram_pct, g_pool_ram_scale);
         } else {
             g_pool_ram_scale = 1.0;
         }
@@ -3583,6 +3623,9 @@ static host_pool_t * table_pool_locked(table_t & t) {
         slots = 1;   // a pool that cannot hold one expert cannot replace the master
     }
     if (slots > t.n_experts) {
+        slots = t.n_experts;
+    }
+    if (g_ingraph_layers > 0 && t.layer >= 0 && t.layer < g_ingraph_layers && !table_cold_ok(t)) {
         slots = t.n_experts;
     }
     // RESOLVE, then classify, then report -- in that order.  This used to classify the PLAN and clamp it
@@ -8045,6 +8088,9 @@ void alloc_all_locked() {
     // pageable and has no device mapping -- which is the default `-lme auto` layout on a mapped load
     // ("a pinned per-EXPERT pool of the whole host expert set (a MIRROR)").
     for (table_t & t : g_tables) {
+        if (g_ingraph_layers > 0 && t.layer >= 0 && t.layer < g_ingraph_layers && t.slots > 0 && !table_cold_ok(t)) {
+            (void) table_pool_locked(t);
+        }
         t.dr_pool_ok = t.slots > 0 && !table_cold_ok(t) && pool_covers_table_peek_locked(t);
     }
 }
@@ -8095,6 +8141,18 @@ int64_t moe_cache_pass_end(int device, void * stream) {
         if (t.device == device && t.taken_cpy != nullptr) {
             t.taken_cpy = nullptr;
             cleared++;
+        }
+        if (g_ingraph_layers > 0 && t.device == device && t.ingraph_pass_n > 0) {
+            if (g_ingraph_lag && t.dr_lag_ev != nullptr && stream != nullptr) {
+                device_guard dg(device);
+                if (cudaEventRecord(t.dr_lag_ev, (cudaStream_t) stream) == cudaSuccess) {
+                    t.dr_lag_flag = false;
+                    t.dr_lag_n    = t.ingraph_pass_n;
+                } else {
+                    (void) cudaGetLastError();
+                }
+            }
+            t.ingraph_pass_n = 0;
         }
     }
     g_takeover_stale += cleared;
@@ -13015,6 +13073,7 @@ int moe_cache_register_host(const ggml_tensor * weight, const ggml_tensor * weig
     {
         std::lock_guard<std::mutex> lock(g_mutex);
         table_t & t = g_tables[table];
+        g_dr_key_to_id[{ (const void *) weight, device }] = table;
         if (!t.primed) {
             t.primed = true;
         }
@@ -13485,7 +13544,9 @@ static __global__ void moe_cache_remap_kernel(const int32_t * __restrict__ ids, 
         int32_t e = ids[(int64_t) (i / n_used) * ids_s1 + i % n_used];
         e = e >= 0 && e < n_experts ? e : 0;   // router ids are always in range; never index outside the map
         jobs.remap[blockIdx.y][i] = jobs.map[blockIdx.y][e];
-        jobs.lag[blockIdx.y][i]   = e;
+        if (jobs.lag[blockIdx.y] != nullptr) {
+            jobs.lag[blockIdx.y][i] = e;
+        }
     }
     // single-block jobs only (the host sets seq only then): every lag write of the job is in this block
     if (jobs.seq[blockIdx.y] != nullptr) {
@@ -14190,7 +14251,7 @@ static bool devremap_ok_locked(const table_t & t, int64_t n_used, int64_t n_tok,
 }
 
 // The one-call-late policy and the map upload for one table.  False: decline (the eager path serves the input).
-static bool devremap_prep_locked(table_t & t, int table_id, void * stream) {
+static bool devremap_prep_locked(table_t & t, int table_id, void * stream, bool sync_map_ev = false) {
     const moe_prof_host_timer prof_timer(&g_prof_host_prep_us);
     if (t.dr_device < 0 && !devremap_alloc_locked(t)) {
         return false;
@@ -14213,6 +14274,9 @@ static bool devremap_prep_locked(table_t & t, int table_id, void * stream) {
         }
     }
     if (t.dr_lag_n > 0) {
+        if (sync_map_ev) {
+            g_ingraph_lag_updates++;
+        }
         const int n = (int) t.dr_lag_n;
         t.dr_lag_n = 0;
         if (g_heat_on) {   // the decode-band tally the eager path keeps, one call late
@@ -14278,9 +14342,12 @@ static bool devremap_prep_locked(table_t & t, int table_id, void * stream) {
     }
     // 2. The device map, re-uploaded only after a residency change.
     if (t.slot_dirty || !t.dr_map_ok) {
-        if (cudaEventQuery(t.dr_map_ev) != cudaSuccess) {   // the previous upload still reads the staging: decline
+        if (cudaEventQuery(t.dr_map_ev) != cudaSuccess) {
             (void) cudaGetLastError();
-            return false;
+            if (!sync_map_ev || cudaEventSynchronize(t.dr_map_ev) != cudaSuccess) {
+                (void) cudaGetLastError();
+                return false;
+            }
         }
         const bool pinned = table_cold_ok(t);
         host_pool_t * pool = nullptr;
@@ -14466,6 +14533,116 @@ bool moe_cache_remap_dev(const ggml_tensor * weight, const ggml_tensor * weight_
     b.n_tok  = n_tok;
     b.pending.assign(job_id + 1, job_id + n_jobs);
     return publish();
+}
+
+bool moe_cache_ingraph_ok(const ggml_tensor * weight, int64_t n_used, int64_t n_tok, int device) {
+    if (!g_enabled || g_ingraph_layers <= 0 || !g_sized || moe_cache_cpu_split_enabled() ||
+        weight == nullptr || n_used <= 0 || n_tok <= 0 || n_tok > MOE_EXPERT_CACHE_MAX_TOK) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(g_mutex);
+    const auto it = g_dr_key_to_id.find({ (const void *) weight, device });
+    if (it == g_dr_key_to_id.end() || it->second < 0 || it->second >= (int) g_tables.size()) {
+        return false;
+    }
+    table_t & t = g_tables[it->second];
+    if (t.layer < 0 || t.layer >= g_ingraph_layers) {
+        return false;
+    }
+    if (!devremap_ok_locked(t, n_used, n_tok, device)) {
+        return false;
+    }
+    if (t.dr_device < 0 && !devremap_alloc_locked(t)) {
+        return false;
+    }
+    return true;
+}
+
+void moe_cache_ingraph_prep_graph(const ggml_cgraph * cgraph, int device, void * stream) {
+    if (!g_enabled || g_ingraph_layers <= 0 || !g_sized || cgraph == nullptr || stream == nullptr ||
+        moe_cache_cpu_split_enabled()) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(g_mutex);
+    device_guard dg(device);
+    for (int i = 0; i < cgraph->n_nodes; i++) {
+        const ggml_tensor * node = cgraph->nodes[i];
+        if (node == nullptr || node->op != GGML_OP_MUL_MAT_ID || node->src[0] == nullptr || node->src[2] == nullptr) {
+            continue;
+        }
+        const ggml_tensor * w = node->src[0];
+        if (w->buffer == nullptr || !ggml_backend_buffer_is_host(w->buffer)) {
+            continue;
+        }
+        const int64_t n_used = node->src[2]->ne[0];
+        const int64_t n_tok  = node->src[2]->ne[1];
+        if (n_used <= 0 || n_tok <= 0 || n_tok > MOE_EXPERT_CACHE_MAX_TOK) {
+            continue;
+        }
+        const auto it = g_dr_key_to_id.find({ (const void *) w, device });
+        if (it == g_dr_key_to_id.end() || it->second < 0 || it->second >= (int) g_tables.size()) {
+            continue;
+        }
+        const int id = it->second;
+        table_t & t = g_tables[id];
+        if (t.layer < 0 || t.layer >= g_ingraph_layers || t.ingraph_pass_n > 0) {
+            continue;
+        }
+        if (!devremap_ok_locked(t, n_used, n_tok, device)) {
+            continue;
+        }
+        if (devremap_prep_locked(t, id, stream, /*sync_map_ev=*/true)) {
+            t.ingraph_pass_n = n_used * n_tok;
+            g_ingraph_preps++;
+        }
+    }
+}
+
+bool moe_cache_ingraph_remap(const ggml_tensor * op, const ggml_tensor * weight,
+                             const ggml_tensor * ids, void * stream, int device) {
+    GGML_UNUSED(op);
+    if (!g_enabled || g_ingraph_layers <= 0 || weight == nullptr || ids == nullptr ||
+        ids->data == nullptr || stream == nullptr || ids->type != GGML_TYPE_I32 ||
+        weight->buffer == nullptr || !ggml_backend_buffer_is_host(weight->buffer)) {
+        return false;
+    }
+    const int64_t n_used = ids->ne[0];
+    const int64_t n_tok  = ids->ne[1];
+    if (n_used <= 0 || n_tok <= 0 || n_tok > MOE_EXPERT_CACHE_MAX_TOK ||
+        ids->nb[0] != sizeof(int32_t) || ids->nb[1] % sizeof(int32_t) != 0) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(g_mutex);
+    const auto it = g_dr_key_to_id.find({ (const void *) weight, device });
+    if (it == g_dr_key_to_id.end() || it->second < 0 || it->second >= (int) g_tables.size()) {
+        return false;
+    }
+    const int id = it->second;
+    table_t & t = g_tables[id];
+    const int64_t n = n_used * n_tok;
+    if (t.layer < 0 || t.layer >= g_ingraph_layers || !t.dr_map_ok ||
+        t.dr_map_dev == nullptr || t.remap_dev == nullptr || t.arena == nullptr ||
+        t.slots <= 0 || t.fill_failed || n > t.remap_cap) {
+        return false;
+    }
+    const int64_t s1 = (int64_t) (ids->nb[1] / sizeof(int32_t));
+    moe_devremap_jobs jobs = {};
+    jobs.map[0]     = t.dr_map_dev;
+    jobs.remap[0]   = t.remap_dev;
+    jobs.lag[0]     = g_ingraph_lag ? t.dr_lag_dev : nullptr;
+    jobs.seq[0]     = nullptr;
+    jobs.seq_val[0] = 0;
+    moe_cache_remap_kernel<<<dim3((unsigned) ((n + 255) / 256), 1), 256, 0, (cudaStream_t) stream>>>(
+            (const int32_t *) ids->data, s1, (int) n_used, (int) n_tok, t.n_experts, jobs);
+    if (cudaGetLastError() != cudaSuccess) {
+        return false;
+    }
+    t.remap_n_used        = n_used;
+    t.remap_n_tok         = n_tok;
+    t.remap_prefill       = false;
+    g_alias_to_id[weight] = id;
+    g_ingraph_remaps++;
+    return true;
 }
 
 // Coalesced PCIe staging ring for cold misses (Rank 3)
@@ -14971,6 +15148,12 @@ moe_cache_serve_status moe_cache_fusion_serve(const ggml_tensor * op, const ggml
     if (!g_enabled || src0 == nullptr || ids == nullptr) {
         return MOE_CACHE_SERVE_NONE;
     }
+    if (g_ingraph_layers > 0 && stream != nullptr) {
+        (void) moe_cache_ingraph_remap(op, src0, ids, stream, device);
+        if (gate != nullptr) {
+            (void) moe_cache_ingraph_remap(op, gate, ids, stream, device);
+        }
+    }
     // Ask each lane the SAME question the per-op consumer asks, through the same entry point, so the
     // placement this returns is exactly the one the per-op chain would have resolved -- and so `get_ok`
     // keeps counting one redirected TABLE READ rather than one fused launch.
@@ -15041,6 +15224,12 @@ bool moe_cache_table_serves(const ggml_tensor * op, const ggml_tensor * weight, 
     }
     std::lock_guard<std::mutex> lock(g_mutex);
     int id = alias_find_checked(weight, device, op != nullptr ? name_layer(op) : -1);
+    if (id < 0 && g_ingraph_layers > 0 && weight->buffer != nullptr && ggml_backend_buffer_is_host(weight->buffer)) {
+        const auto dit = g_dr_key_to_id.find({ (const void *) weight, device });
+        if (dit != g_dr_key_to_id.end()) {
+            id = dit->second;
+        }
+    }
     if (id < 0 && op != nullptr && weight->buffer != nullptr) {
         const int layer = name_layer(op);
         const auto sit = g_sem_to_id.find(std::make_tuple(layer, sem_role(weight), device));
@@ -15065,6 +15254,12 @@ bool moe_cache_table_serves_any(const ggml_tensor * op, const ggml_tensor * weig
     }
     std::lock_guard<std::mutex> lock(g_mutex);
     int id = alias_find_checked(weight, device, op != nullptr ? name_layer(op) : -1);
+    if (id < 0 && g_ingraph_layers > 0 && weight->buffer != nullptr && ggml_backend_buffer_is_host(weight->buffer)) {
+        const auto dit = g_dr_key_to_id.find({ (const void *) weight, device });
+        if (dit != g_dr_key_to_id.end()) {
+            id = dit->second;
+        }
+    }
     if (id < 0 && op != nullptr && weight->buffer != nullptr) {
         const auto sit = g_sem_to_id.find(std::make_tuple(name_layer(op), sem_role(weight), device));
         if (sit != g_sem_to_id.end()) {
@@ -15079,6 +15274,10 @@ bool moe_cache_table_serves_any(const ggml_tensor * op, const ggml_tensor * weig
         return false;
     }
     if (t.identity && t.slots >= t.n_experts) {
+        return true;
+    }
+    if (g_ingraph_layers > 0 && t.layer >= 0 && t.layer < g_ingraph_layers &&
+        t.dr_map_ok && t.dr_map_dev != nullptr && t.remap_dev != nullptr && devremap_cold_ok_locked(t)) {
         return true;
     }
     return t.remap_dev != nullptr && t.remap_n_used > 0;
@@ -15506,6 +15705,11 @@ static void report_locked() {
     if (g_devremap_offers > 0 || g_devremap_calls > 0) {
         GGML_LOG_INFO("%s: device remap: %lld tables served, %lld of %lld offers declined\n", __func__,
                       (long long) g_devremap_calls, (long long) g_devremap_declined, (long long) g_devremap_offers);
+    }
+    if (g_ingraph_layers > 0 && (g_ingraph_preps > 0 || g_ingraph_remaps > 0)) {
+        GGML_LOG_INFO("%s: in-graph remap (layers < %d, lag=%d): %lld preps, %lld direct/capture remaps, %lld lag updates\n",
+                      __func__, g_ingraph_layers, g_ingraph_lag ? 1 : 0,
+                      (long long) g_ingraph_preps, (long long) g_ingraph_remaps, (long long) g_ingraph_lag_updates);
     }
     if (g_adapt_async && (g_adapt_rounds > 0 || g_adapt_swaps_done > 0)) {
         GGML_LOG_INFO("%s: async adapt: %lld round(s), %lld swap(s) (decay=%.3f, budget=%d, every=%d)\n",

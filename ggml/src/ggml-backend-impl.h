@@ -397,6 +397,11 @@ extern "C" {
         // after it in a backend that does not list it, and `ggml_backend_cpu_i` / `ggml_backend_rpc_interface` do
         // not.
         void (*moe_cache_residency)(ggml_backend_t backend, int64_t * covered, int64_t * host);
+
+        // True when the backend can serve this host-weight MUL_MAT_ID in-graph via device remap
+        // (no split boundary and no scheduler tensor copy). Appended to preserve positional initializers.
+        bool (*moe_cache_ingraph_ok)(ggml_backend_t backend, const struct ggml_tensor * weight,
+                                     int64_t n_used, int64_t n_tok);
     };
 
     struct ggml_backend {

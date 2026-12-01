@@ -377,6 +377,10 @@ void moe_cache_heat_observe(const struct ggml_tensor * op, const struct ggml_ten
 // table (TODO #269).  Under `-sm tensor` the Meta backend forwards it to every simple device.
 bool moe_cache_remap_dev(const struct ggml_tensor * weight, const struct ggml_tensor * weight_cpy, const struct ggml_tensor * ids,
                          void * stream, int device, bool check_only);
+bool moe_cache_ingraph_ok(const struct ggml_tensor * weight, int64_t n_used, int64_t n_tok, int device);
+void moe_cache_ingraph_prep_graph(const struct ggml_cgraph * cgraph, int device, void * stream);
+bool moe_cache_ingraph_remap(const struct ggml_tensor * op, const struct ggml_tensor * weight,
+                             const struct ggml_tensor * ids, void * stream, int device);
 bool moe_cache_update_host(const struct ggml_tensor * weight, const struct ggml_tensor * weight_cpy,
                            const int32_t * ids, int64_t n_used, int64_t n_tok,
                            size_t ids_nb0, size_t ids_nb1, void * stream,

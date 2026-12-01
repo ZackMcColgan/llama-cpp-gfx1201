@@ -8447,6 +8447,7 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
     // `ids` copies are re-dispatched through this same function, whose cache check then misses
     // (the copies are stack pointers), so the normal kernel selection runs on the compact table.
     if (moe_cache_enabled()) {
+        (void) moe_cache_ingraph_remap(dst, src0, ids, ctx.stream(), ctx.device);
         void *    arena   = nullptr;
         void *    remap   = nullptr;
         int64_t   n_slots = 0;
@@ -10711,6 +10712,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     // inside ONE `graph_compute` call -- but the `input_cpy` buffer the promise names is recycled by later
     // graphs, and a captured replay never dispatches and so never consumes its promise.  Clearing them at the END
     // (a scope guard: every return path) keeps the repair's premise to the pass that made the promise.
+    moe_cache_ingraph_prep_graph(cgraph, cuda_ctx->device, cuda_ctx->stream());
     struct moe_cache_pass_guard {
         int device;
         cudaStream_t stream;
@@ -11989,6 +11991,7 @@ static const ggml_backend_i ggml_backend_cuda_interface = {
     /* .moe_cache_prefill_stream = */ ggml_backend_cuda_moe_cache_prefill_stream,
     /* .stage_release           = */ ggml_backend_cuda_stage_release,
     /* .moe_cache_residency     = */ ggml_backend_cuda_moe_cache_residency,
+    /* .moe_cache_ingraph_ok    = */ ggml_backend_cuda_moe_cache_ingraph_ok,
 };
 
 static ggml_guid_t ggml_backend_cuda_guid() {

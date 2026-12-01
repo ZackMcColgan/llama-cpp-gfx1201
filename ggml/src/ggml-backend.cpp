@@ -2001,6 +2001,20 @@ static int sched_host_weight_layer(const struct ggml_tensor * node) {
     return -1;
 }
 
+static bool sched_moe_ingraph_ok(ggml_backend_t backend, const struct ggml_tensor * node, const struct ggml_tensor * weight) {
+    if (backend == NULL || backend->iface.moe_cache_ingraph_ok == NULL ||
+        node == NULL || node->op != GGML_OP_MUL_MAT_ID || node->src[0] != weight || node->src[2] == NULL ||
+        weight == NULL || weight->buffer == NULL ||
+        weight->buffer->usage != GGML_BACKEND_BUFFER_USAGE_WEIGHTS ||
+        !ggml_backend_buffer_is_host(weight->buffer)) {
+        return false;
+    }
+    if (node->ne[2] > sched_moe_cache_band(backend)) {
+        return false;
+    }
+    return backend->iface.moe_cache_ingraph_ok(backend, weight, node->src[2]->ne[0], node->src[2]->ne[1]);
+}
+
 void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgraph * graph) {
     // reset splits
     sched->n_splits = 0;
@@ -2364,6 +2378,9 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
                     if (src->buffer != NULL && src->buffer->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
                         int src_backend_id = tensor_backend_id(src);
                         if (src_backend_id != cur_backend_id && !ggml_backend_sched_buffer_supported(sched, src, cur_backend_id)) {
+                            if (j == 0 && sched_moe_ingraph_ok(sched->backends[cur_backend_id], node, src)) {
+                                continue;
+                            }
                             // wip/moe-expert-cache: a cache-managed routed expert op (the decode MoE) reads
                             // the cache arena at runtime - the scheduler's `input_cpy` is never filled (the
                             // backend hook takes it over) and only exists to carry the tensor's split state.
@@ -2421,7 +2438,8 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
             // previous split and the ids are ready, which is the shape every other config has.
             // `next_moe_layer` keeps the layer's gate/up/down in the split that starts here.
             if (!need_new_split && node_backend_id == cur_backend_id &&
-                node->op == GGML_OP_MUL_MAT_ID && node->src[2] != NULL) {
+                node->op == GGML_OP_MUL_MAT_ID && node->src[2] != NULL &&
+                !sched_moe_ingraph_ok(sched->backends[cur_backend_id], node, node->src[0])) {
                 const int L = sched_host_weight_layer(node);
                 if (L >= 0) {
                     const struct ggml_tensor * ids_root = node->src[2];
@@ -2471,6 +2489,9 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
                 GGML_ASSERT(src_backend_id != -1); // all inputs should be assigned by now
 
                 if (src_backend_id != cur_backend_id && !ggml_backend_sched_buffer_supported(sched, src, cur_backend_id)) {
+                    if (j == 0 && sched_moe_ingraph_ok(sched->backends[cur_backend_id], node, src)) {
+                        continue;
+                    }
                     // create a copy of the input in the split's backend
                     if (tensor_id_copy(src_id, cur_backend_id, 0) == NULL) {
                         ggml_backend_t backend = sched->backends[cur_backend_id];

@@ -38,6 +38,7 @@ bool   ggml_backend_cuda_moe_cache_pending(ggml_backend_t backend);
 bool   ggml_backend_cuda_moe_cache_register(ggml_backend_t backend, const ggml_tensor * weight, const ggml_tensor * weight_cpy, size_t slice_off, int split_axis, const struct ggml_backend_moe_slice * slices, int n_slices);
 bool   ggml_backend_cuda_moe_cache_gather(ggml_backend_t backend, const ggml_tensor * weight, const ggml_tensor * weight_cpy, const ggml_tensor * ids, size_t slice_off, int split_axis);
 bool   ggml_backend_cuda_moe_cache_remap(ggml_backend_t backend, const ggml_tensor * weight, const ggml_tensor * weight_cpy, const ggml_tensor * ids, bool check_only);
+bool   ggml_backend_cuda_moe_cache_ingraph_ok(ggml_backend_t backend, const ggml_tensor * weight, int64_t n_used, int64_t n_tok);
 size_t ggml_backend_cuda_fattn_stage_bound(ggml_backend_t backend, int type_k, int type_v);
 size_t ggml_backend_cuda_fattn_stage_used(ggml_backend_t backend);
 size_t ggml_backend_cuda_h2d_stage_used(ggml_backend_t backend);
