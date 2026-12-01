@@ -1281,7 +1281,9 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
 #ifdef USE_CUDA_GRAPH
         int n_captured = 0;
         for (const auto & [key, graph] : ctx.cuda_graphs) {
-            n_captured += graph->instances.size();
+            for (const auto & id : graph->ident) {
+                n_captured += id.instances.size();
+            }
         }
         if (n_captured > 0) {
             GGML_LOG_DEBUG(GGML_CUDA_NAME " pool[%d]: memory freed, %d captured CUDA graphs must be captured again\n", device, n_captured);
@@ -1973,7 +1975,7 @@ bool ggml_backend_cuda_context::any_cuda_graph_enabled() const {
 
 bool ggml_backend_cuda_context::any_cuda_graph_has_instance() const {
     for (const auto & [key, graph] : cuda_graphs) {
-        if (graph && !graph->instances.empty()) {
+        if (graph && graph->has_instances()) {
             return true;
         }
     }
@@ -9484,7 +9486,7 @@ static void ggml_cuda_graph_stats_arm() {
 //
 // The source run is looked up by source INDEX, so it is equivalent to the old fixed GGML_MAX_SRC compare:
 // the node-header compare has already established that the null/non-null layout of `src[]` is unchanged.
-static bool ggml_cuda_graph_props_match(const ggml_cuda_graph & graph, const ggml_cgraph * cgraph) {
+static bool ggml_cuda_graph_props_match(const ggml_cuda_graph::identity & graph, const ggml_cgraph * cgraph) {
     if ((int) graph.prop_nodes.size() != cgraph->n_nodes) {
         return false;
     }
@@ -9517,7 +9519,7 @@ static bool ggml_cuda_graph_props_match(const ggml_cuda_graph & graph, const ggm
 
 // Record `cgraph` as the graph's replay identity.  Only the recapture path pays for this; the vectors keep
 // their capacity across calls, so a churning shape does not re-allocate every step.
-static void ggml_cuda_graph_props_store(ggml_cuda_graph & graph, const ggml_cgraph * cgraph) {
+static void ggml_cuda_graph_props_store(ggml_cuda_graph::identity & graph, const ggml_cgraph * cgraph) {
     graph.prop_nodes.resize(cgraph->n_nodes);
     graph.prop_src_off.resize((size_t) cgraph->n_nodes + 1);
     graph.prop_srcs.clear();
@@ -9544,30 +9546,70 @@ static void ggml_cuda_graph_props_store(ggml_cuda_graph & graph, const ggml_cgra
 // the caller: the key computation walks the subgraph (a virtual `get_usage` call per source), and it used
 // to be repeated here and in the graph_optimize hook for the same graph.
 static bool ggml_cuda_graph_update_required(ggml_cuda_graph * graph, ggml_cgraph * cgraph) {
-    bool res = false;
-
-    if (cgraph->uid != 0 &&
-        cgraph->uid == graph->uid) {
-        if (ggml_cuda_graph_debug_enabled()) {
-            GGML_LOG_DEBUG("CUDA Graph id %zu reused\n", cgraph->uid);
+    // Select the stored identity this live graph replays against.  Several identities are
+    // kept per key (ggml_cuda_graph::N_IDENT) because the decode interleave rebuilds the
+    // same logical graph at alternating address layouts (see ggml_cuda_graph::identity in
+    // graph.cuh); a single stored identity chases the alternation and replay never sticks.
+    // A slot is selected only by its uid fast path or by the full property compare against
+    // THAT slot, so the safety argument is the single-identity one, applied per slot.
+    for (int s = 0; s < ggml_cuda_graph::N_IDENT; ++s) {
+        ggml_cuda_graph::identity & id = graph->ident[s];
+        if (id.prop_nodes.empty()) {
+            continue;
         }
-        GGML_ASSERT((int)graph->prop_nodes.size() == cgraph->n_nodes);
-        return false;
+        if (cgraph->uid != 0 &&
+            cgraph->uid == id.uid) {
+            if (ggml_cuda_graph_debug_enabled()) {
+                GGML_LOG_DEBUG("CUDA Graph id %zu reused\n", cgraph->uid);
+            }
+            GGML_ASSERT((int)id.prop_nodes.size() == cgraph->n_nodes);
+            graph->cur = s;
+            id.last_selected = ++graph->ident_clock;
+            return false;
+        }
+        if (ggml_cuda_graph_props_match(id, cgraph)) {
+            id.uid = cgraph->uid;
+            graph->cur = s;
+            id.last_selected = ++graph->ident_clock;
+            return false;
+        }
     }
 
-    graph->uid = cgraph->uid;
-
-    // A difference anywhere means "recapture", so the store is rewritten from the top rather than node by
-    // node.  `had` keeps the counter's meaning: a difference on a graph we already had is a refused replay;
-    // a first sight of a shape is not.
-    const bool had = (int) graph->prop_nodes.size() == cgraph->n_nodes;
-    if (!ggml_cuda_graph_props_match(*graph, cgraph)) {
-        if (had) { g_gc_n_propchg++; }
-        ggml_cuda_graph_props_store(*graph, cgraph);
-        res = true;
+    // No stored identity matches: record the live graph as an identity, replacing an
+    // empty slot or the least recently selected one.  The store is rewritten from the
+    // top rather than node by node.  `had` keeps the counter's meaning: a difference
+    // on a graph we already had is a refused replay; a first sight of a shape is not.
+    bool had = false;
+    for (int s = 0; s < ggml_cuda_graph::N_IDENT; ++s) {
+        if ((int) graph->ident[s].prop_nodes.size() == cgraph->n_nodes) {
+            had = true;
+            break;
+        }
     }
+    if (had) { g_gc_n_propchg++; }
 
-    return res;
+    int victim = 0;
+    for (int s = 1; s < ggml_cuda_graph::N_IDENT; ++s) {
+        const ggml_cuda_graph::identity & cand  = graph->ident[s];
+        const ggml_cuda_graph::identity & cur_v = graph->ident[victim];
+        if (cand.prop_nodes.empty() && !cur_v.prop_nodes.empty()) {
+            victim = s;
+        } else if (!cand.prop_nodes.empty() && !cur_v.prop_nodes.empty() &&
+                   cand.last_selected < cur_v.last_selected) {
+            victim = s;
+        }
+    }
+    ggml_cuda_graph::identity & id = graph->ident[victim];
+    ggml_cuda_graph_props_store(id, cgraph);
+    id.uid = cgraph->uid;
+    // The replaced identity's execs must never launch against the new property set:
+    // clearing its warmup keeps them unlaunchable until a recapture refreshes them.
+    id.warmup_complete = false;
+    id.capture_deferred = false;
+    id.mem_gen = 0;
+    graph->cur = victim;
+    id.last_selected = ++graph->ident_clock;
+    return true;
 }
 
 #ifdef USE_CUDA_GRAPH_CLUSTER_CHECK
@@ -9679,19 +9721,20 @@ static void ggml_cuda_graph_launch_chunk(ggml_backend_cuda_context * cuda_ctx, g
     cudaGraph_t cuda_graph = nullptr;
     CUDA_CHECK(cudaStreamEndCapture(cuda_ctx->stream(), &cuda_graph));
 
-    if (idx < graph->instances.size()) {
-        ggml_cuda_graph_update_executable(graph->instances[idx], cuda_graph, cuda_ctx->device);
+    std::vector<ggml_cuda_graph_instance> & instances = graph->ident[graph->cur].instances;
+    if (idx < instances.size()) {
+        ggml_cuda_graph_update_executable(instances[idx], cuda_graph, cuda_ctx->device);
     } else {
-        GGML_ASSERT(idx == graph->instances.size());
-        graph->instances.emplace_back();
-        CUDA_CHECK(cudaGraphInstantiate(&graph->instances[idx].handle, cuda_graph, nullptr, nullptr, 0));
+        GGML_ASSERT(idx == instances.size());
+        instances.emplace_back();
+        CUDA_CHECK(cudaGraphInstantiate(&instances[idx].handle, cuda_graph, nullptr, nullptr, 0));
 #ifdef USE_CUDA_GRAPH_CLUSTER_CHECK
-        graph->instances[idx].clusters = ggml_cuda_graph_get_clusters(cuda_graph, cuda_ctx->device);
+        instances[idx].clusters = ggml_cuda_graph_get_clusters(cuda_graph, cuda_ctx->device);
 #endif // USE_CUDA_GRAPH_CLUSTER_CHECK
     }
     CUDA_CHECK(cudaGraphDestroy(cuda_graph));
 
-    CUDA_CHECK(cudaGraphLaunch(graph->instances[idx], cuda_ctx->stream()));
+    CUDA_CHECK(cudaGraphLaunch(instances[idx], cuda_ctx->stream()));
 }
 #endif // USE_CUDA_GRAPH
 
@@ -10007,10 +10050,10 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
             ggml_cuda_graph_launch_chunk(cuda_ctx, graph, n_chunks++);
 
             // drop the chunks left over from a longer graph
-            for (size_t i = n_chunks; i < graph->instances.size(); ++i) {
-                CUDA_CHECK(cudaGraphExecDestroy(graph->instances[i]));
+            for (size_t i = n_chunks; i < graph->ident[graph->cur].instances.size(); ++i) {
+                CUDA_CHECK(cudaGraphExecDestroy(graph->ident[graph->cur].instances[i]));
             }
-            graph->instances.resize(n_chunks);
+            graph->ident[graph->cur].instances.resize(n_chunks);
             graph_evaluated_or_captured = true; // CUDA graph has been captured
 
             std::lock_guard<std::mutex> lock(ggml_cuda_lock);
@@ -10024,7 +10067,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
 
     if (use_cuda_graph && !cuda_graph_update_required) {
         // the chunks were launched during capture, otherwise launch them here
-        for (cudaGraphExec_t instance : graph->instances) {
+        for (cudaGraphExec_t instance : graph->ident[graph->cur].instances) {
             CUDA_CHECK(cudaGraphLaunch(instance, cuda_ctx->stream()));
         }
 #else
@@ -10099,7 +10142,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
 
 #ifdef USE_CUDA_GRAPH
 static bool ggml_cuda_graph_set_enabled(ggml_backend_cuda_context * cuda_ctx, ggml_cuda_graph * graph) {
-    if (graph->instances.empty()) {
+    if (!graph->has_instances()) {
         if (ggml_cuda_info().devices[cuda_ctx->device].cc < GGML_CUDA_CC_VOLTA) {
             if (!graph->disable_due_to_gpu_arch && ggml_cuda_graph_debug_enabled()) {
                 GGML_LOG_DEBUG("%s: disabling CUDA graphs due to GPU architecture\n", __func__);
@@ -10184,8 +10227,8 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     ggml_cuda_graph_set_enabled(cuda_ctx, graph);
 
     if (!op_timing && graph->is_enabled()) {
-        // graph->uid is set only for a compatible graph (see ggml_cuda_graph_update_required), so a reused graph needs no new check
-        const bool graph_reused     = cgraph->uid != 0 && cgraph->uid == graph->uid;
+        // an identity uid is set only for a compatible graph (see ggml_cuda_graph_update_required), so a reused graph needs no new check
+        const bool graph_reused     = cgraph->uid != 0 && graph->uid_matches(cgraph->uid);
         const bool graph_compatible = graph_reused || ggml_cuda_graph_check_compability(cgraph);
         if (graph_compatible) {
             // PRE-FILL graphs use varying ubatch sizes, so each is a separate graph
@@ -10200,6 +10243,8 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
                 use_cuda_graph = false;
             } else {
             const bool properties_changed = ggml_cuda_graph_update_required(graph, cgraph);
+            // the identity update_required selected for this call; its capture state is used below
+            ggml_cuda_graph::identity & ident = graph->ident[graph->cur];
 
             // A capture must NEVER start while the slab's wide band is armed.  The band is reclaimed at
             // the prefill -> decode drop, so it cannot hold a captured graph's pointers (that is why
@@ -10212,23 +10257,23 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
             const bool band_armed = ggml_cuda_slab_enabled() &&
                                     ggml_cuda_slab_wide_available(cuda_ctx->device);
 
-            if (!graph->warmup_complete) {
+            if (!ident.warmup_complete) {
                 // Warmup: need at least 2 calls with no property change on the 2nd call
                 if (!properties_changed) {
                     if (band_armed) {
                         // This direct run is served from the band, so it leaves nothing in the pool for a
                         // capture: warm up again on the first disarmed pass (capture_deferred).
-                        graph->capture_deferred = true;
-                    } else if (graph->capture_deferred) {
+                        ident.capture_deferred = true;
+                    } else if (ident.capture_deferred) {
                         // First disarmed pass after an armed stretch: run directly so the pool really
                         // holds this graph's temporaries, then capture on the next call.
-                        graph->capture_deferred = false;
-                        graph->warmup_complete = true;
+                        ident.capture_deferred = false;
+                        ident.warmup_complete = true;
                         if (ggml_cuda_graph_trace()) {
                             GGML_LOG_WARN("%s: device %d: deferred-capture warmup (direct run)\n", __func__, cuda_ctx->device);
                         }
                     } else {
-                        graph->warmup_complete = true;
+                        ident.warmup_complete = true;
                         GGML_LOG_DEBUG("%s: CUDA graph warmup complete\n", __func__);
                         use_cuda_graph = true;
                         cuda_graph_update_required = true;
@@ -10239,7 +10284,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
                 // Post-warmup: normal CUDA graph operation
                 if (properties_changed) {
                     // Properties changed - reset warmup, execute directly until stable again
-                    graph->warmup_complete = false;
+                    ident.warmup_complete = false;
                     if (ggml_cuda_graph_debug_enabled()) {
                         GGML_LOG_DEBUG("%s: CUDA graph warmup reset\n", __func__);
                     }
@@ -10248,8 +10293,8 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
                     // recapture a graph whose pool temporaries or scratch buffers were freed since its capture
                     // (GGML_CUDA_GRAPH_MEM_GEN=0 disables the check, A/B only)
                     static const bool mem_gen_check = [] { const char * e = getenv("GGML_CUDA_GRAPH_MEM_GEN"); return !e || atoi(e) != 0; }();
-                    cuda_graph_update_required = graph->instances.empty() ||
-                        (mem_gen_check && graph->mem_gen != ggml_cuda_graph_mem_gen(cuda_ctx->device));
+                    cuda_graph_update_required = ident.instances.empty() ||
+                        (mem_gen_check && ident.mem_gen != ggml_cuda_graph_mem_gen(cuda_ctx->device));
                 }
             }
 
@@ -10262,16 +10307,16 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
                 }
                 use_cuda_graph = false;
                 cuda_graph_update_required = false;
-                graph->warmup_complete = false;
-                graph->capture_deferred = true;
+                ident.warmup_complete = false;
+                ident.capture_deferred = true;
             }
             if (band_armed && !use_cuda_graph) {
                 // Belt-and-braces: ANY direct run in an armed stretch served this graph's pool temporaries
                 // from the band, so the next capture must be preceded by a disarmed direct run.  This also
                 // covers the case where the band drops between two armed runs (properties changed, or the
                 // warmup was already complete) and the very next run would otherwise capture immediately.
-                graph->warmup_complete = false;
-                graph->capture_deferred = true;
+                ident.warmup_complete = false;
+                ident.capture_deferred = true;
             }
             } // else: not prefill
         }
@@ -10298,7 +10343,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
             ggml_cuda_lock_counter.fetch_add(1, std::memory_order_relaxed);
         }
 
-        graph->mem_gen = ggml_cuda_graph_mem_gen(cuda_ctx->device);
+        graph->ident[graph->cur].mem_gen = ggml_cuda_graph_mem_gen(cuda_ctx->device);
         cuda_ctx->capturing = true;   // no arena growth / synchronising allocation may happen from here
         CUDA_CHECK(cudaStreamBeginCapture(cuda_ctx->stream(), cudaStreamCaptureModeRelaxed));
     }

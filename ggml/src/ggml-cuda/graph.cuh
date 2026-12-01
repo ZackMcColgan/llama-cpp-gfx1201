@@ -41,28 +41,6 @@ struct ggml_cuda_graph_instance {
 
 struct ggml_cuda_graph {
 #ifdef USE_CUDA_GRAPH
-    ~ggml_cuda_graph() {
-        for (cudaGraphExec_t instance : instances) {
-            CUDA_CHECK(cudaGraphExecDestroy(instance));
-        }
-    }
-    // the ggml graph is captured as a series of CUDA graphs, so the GPU can run one chunk while the next is enqueued
-    std::vector<ggml_cuda_graph_instance> instances;
-    size_t num_nodes = 0;
-    std::vector<cudaGraphNode_t> nodes;
-    bool disable_due_to_gpu_arch = false;
-    bool warmup_complete = false;
-    // A capture was deferred because the slab's wide band was armed: the direct runs in that stretch
-    // served the graph's pool temporaries from the band, so they are NOT cached for a capture.  The
-    // first disarmed compute runs directly to populate the pool (outside the slab), and the capture
-    // follows on the next one.  See the graph-capture guard in ggml-cuda.cu.
-    bool capture_deferred = false;
-    uint64_t uid = 0;
-    int64_t last_used_time = 0;
-    // ggml_cuda_graph_mem_gen() of the graph's device when it was captured: a captured graph bakes in
-    // the addresses of pool temporaries and per-context scratch buffers, so it is recaptured once any
-    // of that memory has been freed (see ggml_cuda_graph_mem_freed)
-    uint64_t mem_gen = 0;
     // What a replay bakes in, per node, packed to the sources the node actually has.  The compare that
     // guards a replay is O(nodes) and runs on EVERY graph_compute (the scheduler mints a fresh
     // `cgraph->uid` per split, so the `uid` early-out in ggml_cuda_graph_update_required cannot fire),
@@ -78,9 +56,74 @@ struct ggml_cuda_graph {
         int64_t      ne[GGML_MAX_DIMS];
         size_t       nb[GGML_MAX_DIMS];
     };
-    std::vector<ggml_tensor>    prop_nodes;
-    std::vector<uint32_t>       prop_src_off;
-    std::vector<src_properties> prop_srcs;
+
+    // One captured identity of this graph key: its own property set, chunk execs and capture
+    // state.  A decode step interleaves two graph families on one scheduler (the width-w
+    // verify splits and the width-1 MTP/draft splits), and the graph allocator's free lists
+    // persist across builds, so the same logical graph is rebuilt at two alternating address
+    // layouts with period 2.  A single stored identity chases that alternation (store A ->
+    // live B fails -> store B -> live A fails) and replay never sticks; keeping
+    // N_IDENT identities absorbs the alternation.  An identity's execs launch only
+    // after the live graph passes the full
+    // property compare against THAT identity, so a replay can never run against live
+    // tensors sitting at another layout's addresses.
+    struct identity {
+        // the ggml graph is captured as a series of CUDA graphs, so the GPU can run one chunk while the next is enqueued
+        std::vector<ggml_cuda_graph_instance> instances;
+        bool warmup_complete = false;
+        // A capture was deferred because the slab's wide band was armed: the direct runs in that stretch
+        // served the graph's pool temporaries from the band, so they are NOT cached for a capture.  The
+        // first disarmed compute runs directly to populate the pool (outside the slab), and the capture
+        // follows on the next one.  See the graph-capture guard in ggml-cuda.cu.
+        bool capture_deferred = false;
+        uint64_t uid = 0;
+        // ggml_cuda_graph_mem_gen() of the graph's device when it was captured: a captured graph bakes in
+        // the addresses of pool temporaries and per-context scratch buffers, so it is recaptured once any
+        // of that memory has been freed (see ggml_cuda_graph_mem_freed)
+        uint64_t mem_gen = 0;
+        // selection clock of the last call that matched or stored this identity (victim choice)
+        uint64_t last_selected = 0;
+        std::vector<ggml_tensor>    prop_nodes;
+        std::vector<uint32_t>       prop_src_off;
+        std::vector<src_properties> prop_srcs;
+    };
+
+    ~ggml_cuda_graph() {
+        for (const identity & id : ident) {
+            for (cudaGraphExec_t instance : id.instances) {
+                CUDA_CHECK(cudaGraphExecDestroy(instance));
+            }
+        }
+    }
+    size_t num_nodes = 0;
+    std::vector<cudaGraphNode_t> nodes;
+    bool disable_due_to_gpu_arch = false;
+    int64_t last_used_time = 0;
+    // How many captured identities one key keeps: the period-2 address alternation needs
+    // exactly two; a wider store was measured to buy nothing (the residual
+    // properties_changed calls are not extra address layouts), so N_IDENT is two.
+    static constexpr int N_IDENT = 2;
+    // the identities this key alternates between, and the one the current call selected
+    identity ident[N_IDENT];
+    int      cur = 0;
+    uint64_t ident_clock = 0;
+
+    bool has_instances() const {
+        for (const identity & id : ident) {
+            if (!id.instances.empty()) {
+                return true;
+            }
+        }
+        return false;
+    }
+    bool uid_matches(uint64_t u) const {
+        for (const identity & id : ident) {
+            if (id.uid == u) {
+                return true;
+            }
+        }
+        return false;
+    }
 
     bool is_enabled() const {
         static const bool disable_cuda_graphs_due_to_env = (getenv("GGML_CUDA_DISABLE_GRAPHS") != nullptr);
