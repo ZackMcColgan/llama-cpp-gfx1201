@@ -3544,6 +3544,26 @@ static uint32_t common_get_enabled_speculative_configs(const std::vector<common_
     return result;
 }
 
+#define SPEC_ENV_STR(name) ([]() -> const char * { \
+    static const char * val = std::getenv(name); \
+    return val; \
+}())
+
+void common_speculative_apply_env_overrides(common_params_speculative & spec) {
+    const char * k5_env = SPEC_ENV_STR("GGML_MOE_VERIFY_K5");
+    if (k5_env != nullptr && std::atoi(k5_env) != 0) {
+        if ((spec.has_aux() || spec.has_dft()) && spec.draft.n_max < 5) {
+            const int32_t prev_n_max = spec.draft.n_max;
+            spec.draft.n_max = 5;
+            if (spec.draft.kv_window > 0 && spec.draft.kv_window < spec.draft.n_max + 1) {
+                spec.draft.kv_window = spec.draft.n_max + 1;
+            }
+            LOG_INF("%s: GGML_MOE_VERIFY_K5=1 raised draft.n_max %d -> %d (draft kv_window=%d)\n",
+                    __func__, prev_n_max, spec.draft.n_max, spec.draft.kv_window);
+        }
+    }
+}
+
 int32_t common_speculative_n_max(const common_params_speculative * spec) {
     int32_t n_max = 0;
 

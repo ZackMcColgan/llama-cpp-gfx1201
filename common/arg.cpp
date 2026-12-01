@@ -724,6 +724,8 @@ void common_models_handler_apply(common_models_handler & handler, common_params 
             task.on_done();
         }
     }
+
+    common_speculative_apply_env_overrides(params.speculative);
 }
 
 //
