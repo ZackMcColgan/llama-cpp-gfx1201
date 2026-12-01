@@ -1155,6 +1155,17 @@ int64_t                             g_cold_admits     = 0;  // misses served col
 int64_t                             g_touch           = 2;  // `admit=touch`: uses since last resident before a fill is allowed
 int64_t                             g_takeover        = 0;
 int64_t                             g_decline_all     = 0;
+// Route-#2 Step 2 (attack 2B): the post-warmup arena FREEZE.  `MOE_EXPERT_CACHE_FREEZE_AFTER_TURNS`
+// is the number of completed turns to warm up for; -1 (the default, and any negative) leaves the
+// freeze disengaged and every path it touches byte-identical to the pre-freeze code.  A "turn" is
+// one completed server request, counted at `moe_cache_get_stats` -- the server's per-turn census
+// seam (called exactly once per finished turn, for its `MoE arena =` line); a front-end that
+// never calls it never engages the freeze, which is the safe direction for an opt-in arm.
+// `g_freeze_blocks` counts the demand misses an engaged freeze kept out of the arena (served cold
+// or declined), so a frozen run is never indistinguishable from an unfrozen one in the report.
+int                                 g_freeze_after_turns = -1;
+int64_t                             g_freeze_turns       = 0;
+int64_t                             g_freeze_blocks      = 0;
 // r362 (issue #368): the per-LAYER stand-down / re-arm tally.  `MOE_EXPERT_CACHE_TABLES=1` prints it with
 // the per-layer residency map at exit, so "which tables stood down in THIS run" is a reading rather than a
 // question: the eviction and re-arm messages carry only counts, and a state that differs run to run differs
@@ -1245,6 +1256,7 @@ bool                                g_heat_on         = false; // MOE_EXPERT_HEA
 // alternative is two knobs that drift apart.
 enum moe_seed_policy_t { MOE_SEED_EAGER = 0, MOE_SEED_AUTO = 1, MOE_SEED_LAZY = 2 };
 int                                 g_seed_policy     = MOE_SEED_EAGER;
+int                                 g_seed_heat_pct   = 100;   // Route-#2 Step 2: the heat prior's share of the seed blend (100 = no blend; see parse_env)
 // Census: how many tables/pools a run actually deferred (the mechanism must never be invisible).
 int64_t                             g_seed_deferred_tables = 0;
 int64_t                             g_seed_deferred_pools  = 0;
@@ -1946,6 +1958,9 @@ void parse_env() {
     // only a re-touch is admitted, so one-shot experts stop churning the arena - which raises `h` as
     // well as cutting transferred bytes.
     g_admit = env_int("MOE_EXPERT_CACHE_ADMIT", 2);
+    // Route-#2 Step 2 (attack 2B): the post-warmup arena freeze (see `access_locked`).  Default
+    // -1 = off; the measured arm sets 2 (turns 1-2 warm up, the arena freezes from turn 3 on).
+    g_freeze_after_turns = env_int("MOE_EXPERT_CACHE_FREEZE_AFTER_TURNS", -1);
     // ON by default (2026-11-06, maintainer's decision): safe in every cell measured -- +7.5 % single-stream,
     // +1.8/-0.9/+0.3 % at npl 1/4/8 -- and `MOE_HOST_POOL_SINK=0` is the kill switch.
     g_pool_sink = env_int("MOE_HOST_POOL_SINK", 1) != 0;
@@ -2038,6 +2053,14 @@ void parse_env() {
     // behaviourally a no-op for an empty arena.
     g_prov_evict     = env_int("MOE_EXPERT_CACHE_PROVISIONAL", 1) != 0;
     g_prefill_seed_n = env_int("MOE_EXPERT_CACHE_PREFILL_SEED_N", 0);
+    // Route-#2 Step 2 (attack 2B): the static-seed blend.  100 (the default) is the pre-blend
+    // behaviour exactly: the persisted heat prior takes every slot it wants and the prefill seed
+    // stays out of a non-empty arena.  Below 100 the heat seed's placement is capped at that
+    // percentage of the arena and `apply_prefill_seed_locked` tops the remaining free slots up
+    // from the current prompt's prefill tally (70 = the design's 70/30 prior/prefill split).
+    g_seed_heat_pct = env_int("MOE_EXPERT_SEED_HEAT_PCT", 100);
+    if (g_seed_heat_pct < 0)   { g_seed_heat_pct = 0; }
+    if (g_seed_heat_pct > 100) { g_seed_heat_pct = 100; }
     g_size_at_prime  = env_int("MOE_EXPERT_CACHE_SIZE_AT_PRIME", 1) != 0;
     // wip/arena-steady-sizing: settle the per-layer slot count against the arena a prefill -> decode drop
     // returns, rather than only restoring the count the sizing pass froze while the wide prefill view was
@@ -5368,6 +5391,13 @@ static cudaError_t fill_slot_from_host(table_t & t, void * dst, size_t expert, c
     return err;
 }
 
+// Route-#2 Step 2 (attack 2B): true once the configured number of warmup turns has completed.
+// The counter is written only by `moe_cache_get_stats` (the per-turn census seam) and read here
+// on the demand path; both run under `g_mutex`, like every counter in this file.
+static inline bool moe_cache_freeze_engaged() {
+    return g_freeze_after_turns >= 0 && g_freeze_turns >= g_freeze_after_turns;
+}
+
 moe_cache_alias access_locked(table_t & t, int32_t expert, void * stream,
                               const int32_t * protect = nullptr, int n_protect = 0,
                               bool * out_cold = nullptr) {
@@ -5411,6 +5441,25 @@ moe_cache_alias access_locked(table_t & t, int32_t expert, void * stream,
     // non-degenerate: without it a never-resident expert would always look like zero demand.
     if (expert >= 0 && expert < (int32_t) t.ghost.size()) {
         t.ghost[expert]++;
+    }
+
+    // Route-#2 Step 2 (attack 2B): an engaged freeze admits NOTHING.  No free-slot fill, no
+    // eviction, no `fill_slot_from_host` on the decode thread: a miss the cold paths can cover
+    // (a pinned master read in place, or a pinned pool slot -- `cold_ok` above) is served cold,
+    // exactly like an admission-rejected miss, and a miss they cannot cover stays non-resident,
+    // so the caller's remap pass declines the op through the existing decline path (counted in
+    // `g_decline_all`).  The invariant a frozen configuration must therefore hold is the cold
+    // one: `table_cold_ok(t) || pool_cold_slot_locked(t, e) >= 0` for the misses it expects to
+    // serve in place.  Callers that cannot be handed a cold read (`out_cold == nullptr` -- the
+    // self-test) keep the fill path, the same condition the admission rule below already uses.
+    if (out_cold != nullptr && moe_cache_freeze_engaged()) {
+        g_freeze_blocks++;
+        if (cold_ok) {
+            *out_cold = true;
+            g_acc_colds++;
+            g_cold_bytes += (int64_t) t.expert_bytes;
+        }
+        return { nullptr, false };
     }
 
     if (t.slots <= 0) {
@@ -5782,9 +5831,18 @@ static int pf_landing_reserve(const table_t & t) {
 void apply_prefill_seed_locked(table_t & t) {
     const bool from_tally = g_prefill_seed;
     if (!g_prefill_seed || t.identity || t.slots <= 0 || t.host == nullptr ||
-        !t.expert_slot.empty() || !heat_seed_above_floor(t)) {
+        !heat_seed_above_floor(t)) {
         return;
-    }    if (from_tally && (int) t.prefill_count.size() != t.n_experts) {
+    }
+    // Route-#2 Step 2 (attack 2B): with the seed blend configured (`MOE_EXPERT_SEED_HEAT_PCT`
+    // below 100) the heat seed has already placed its capped share, and this seed TOPS UP the
+    // slots it left free from the prefill tally instead of requiring an empty arena.  Without a
+    // blend the historical rule holds: a non-empty arena is the prior's, and this seed stays out.
+    const bool top_up = !t.expert_slot.empty();
+    if (top_up && g_seed_heat_pct >= 100) {
+        return;
+    }
+    if (from_tally && (int) t.prefill_count.size() != t.n_experts) {
         return;
     }
     // TODO #318: a SUBSET arena is SEEDED, not placed -- the policy defers the fill to the first miss, and the
@@ -5821,6 +5879,57 @@ void apply_prefill_seed_locked(table_t & t) {
     }
     int seeded = 0;
     bool ok = true;
+    if (top_up) {
+        // Blend top-up: serial fills into the slots the heat seed left free, in tally rank
+        // order, skipping the experts it already placed.  Serial, not the placement queue,
+        // because the queue publishes into slots 0..k-1 -- which are the prior's here.  The
+        // landing reserve is not re-marked for these slots: it designates the heat seed's own
+        // tail, and it is 0 unless the GTT in-place arm is on.
+        const int64_t t_fill = ggml_time_us();
+        int s = 0;   // free-slot cursor
+        for (int i = 0; i < t.n_experts && seeded < k; i++) {
+            const int32_t e = rank[(size_t) i];
+            if (t.expert_slot.find(e) != t.expert_slot.end()) {
+                continue;   // the prior already placed it
+            }
+            while (s < t.slots && t.slot_expert[(size_t) s] >= 0) {
+                s++;
+            }
+            if (s >= t.slots) {
+                break;
+            }
+            void *        dst = (char *) t.arena + (size_t) s * t.expert_bytes;
+            const cudaError_t err = fill_slot_from_host(t, dst, (size_t) e, (cudaStream_t) 0);
+            if (err != cudaSuccess) {
+                (void) cudaGetLastError();
+                ok = false;
+                break;
+            }
+            t.slot_expert[s] = e;
+            t.expert_slot[e] = s;
+            t.slot_prov[s]   = 1;   // provisional until first hit, like every seed placement
+            t.count[e]       = 0;
+            t.ghost[e]       = 0;
+            t.last[e]        = 0;
+            seeded++;
+            s++;
+        }
+        if (ok && seeded > 0 && cudaDeviceSynchronize() != cudaSuccess) {
+            (void) cudaGetLastError();
+            ok = false;
+        }
+        if (seeded > 0) {
+            t.fills      += seeded;
+            t.slot_dirty  = true;
+            GGML_LOG_INFO("%s: layer=%d role=%s prefill-seeded (blend top-up) %d slots (%d experts; "
+                          "%lld prefill tokens), %.1f MiB in %.0f ms\n",
+                          __func__, t.layer, t.role.c_str(), seeded, t.n_experts,
+                          (long long) t.prefill_tokens,
+                          (double) seeded * (double) t.expert_bytes / (1024.0 * 1024.0),
+                          (ggml_time_us() - t_fill) / 1000.0);
+        }
+        return;
+    }
     // rNNN: the sizing fills are a placement -- queue them, then publish in rank order (see
     // `fill_slots_read_locked`; `MOE_EXPERT_FILL_QD=1` is the serial A/B).
     const int64_t        t_fill = ggml_time_us();
@@ -5935,6 +6044,16 @@ void apply_heat_seed_locked(table_t & t) {
     }
     if (k > t.slots) {
         k = t.slots;
+    }
+    // Route-#2 Step 2 (attack 2B): the seed blend cap.  Below 100 the persisted prior places at
+    // most `MOE_EXPERT_SEED_HEAT_PCT` percent of the arena and leaves the remaining slots for
+    // `apply_prefill_seed_locked` to top up from the current prompt's tally.  At the default 100
+    // the cap is not consulted and the prior takes every slot it wants, exactly as before.
+    if (g_seed_heat_pct < 100) {
+        const int cap = (int) ((int64_t) t.slots * g_seed_heat_pct / 100);
+        if (k > cap) {
+            k = cap;
+        }
     }
     int  seeded = 0;
     bool ok = true;
@@ -8524,6 +8643,11 @@ bool moe_cache_get_stats(int64_t * hits, int64_t * misses, int64_t * arena_bytes
         return false;
     }
     std::lock_guard<std::mutex> lock(g_mutex);
+    // Route-#2 Step 2: this call IS the turn boundary (the server calls it once per finished
+    // turn, for the census line), so completed turns for the arena freeze are counted here.
+    // Counted before the snapshot so the count means "turns finished"; the freeze engages from
+    // the NEXT turn on.
+    g_freeze_turns++;
     int64_t h = 0, m = 0, a = 0;
     for (const table_t & t : g_tables) {
         h += t.hits;
@@ -15633,8 +15757,10 @@ static void report_locked() {
                   (long long) g_dec_fuse_mixed);
     if (g_cold_uva) {
         static const char * const admit_names[] = { "always", "value", "touch" };
-        GGML_LOG_INFO("%s: cold admission=%s, admission-rejected (served cold)=%lld\n",
-                      __func__, admit_names[g_admit < 0 || g_admit > 2 ? 0 : g_admit], (long long) g_cold_admits);
+        GGML_LOG_INFO("%s: cold admission=%s, admission-rejected (served cold)=%lld, freeze-blocked=%lld (freeze %s)\n",
+                      __func__, admit_names[g_admit < 0 || g_admit > 2 ? 0 : g_admit], (long long) g_cold_admits,
+                      (long long) g_freeze_blocks,
+                      g_freeze_after_turns < 0 ? "off" : (moe_cache_freeze_engaged() ? "engaged" : "armed"));
     }
     for (int d = 0; d < GGML_CUDA_MAX_DEVICES; d++) {
         if (dev_tables[d] > 0) {
