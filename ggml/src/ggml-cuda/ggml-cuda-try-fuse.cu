@@ -3756,5 +3756,10 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         return n_scale_unary;
     }
 
+    // scale + mul (both orders, owned by scale.cu). Opt-in: GGML_MOE_FUSE_SCALE_MUL=1.
+    if (const int n_scale_mul = ggml_cuda_scale_mul_try_fuse(*cuda_ctx, cgraph, i)) {
+        return n_scale_mul;
+    }
+
     return 0;
 }
