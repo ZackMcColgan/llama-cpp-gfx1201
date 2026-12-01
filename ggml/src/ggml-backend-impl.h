@@ -728,6 +728,12 @@ extern "C" {
 #    define GGML_BACKEND_DL_SCORE_IMPL(score_fn)
 #endif
 
+    // GGML_CUDA_PROFILE: cumulative host microseconds the scheduler has spent
+    // in the MoE ids readback sync complex (ggml_backend_sched_copy_input).
+    // The CUDA backend's profiler reads deltas of this counter; it stays at
+    // zero unless GGML_CUDA_PROFILE names mode 1 or 2.
+    GGML_API int64_t ggml_backend_sched_prof_ids_sync_us(void);
+
 #ifdef  __cplusplus
 }
 #endif

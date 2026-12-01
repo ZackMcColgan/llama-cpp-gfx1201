@@ -23,6 +23,7 @@
 #include <unordered_map>
 #include <string>
 #include <vector>
+#include <atomic>
 
 
 // getenv() is cheap on Linux but takes a lock and rescans the environment block on Windows.  These
@@ -1535,6 +1536,24 @@ struct ggml_backend_sched_split {
 // The staging transport's buffer count is at most GGML_SCHED_PIPE_MAX_BUFS (the scheduler's per-buffer arrays are
 // indexed by it), and the pipeline occupies backend stage slots 0..n-1 of the backend's stage array.
 #define GGML_SCHED_PIPE_MAX_BUFS 4
+
+// GGML_CUDA_PROFILE: host time inside the scheduler's MoE ids readback sync
+// complex (ggml_backend_sched_copy_input). The generic scheduler cannot see
+// the CUDA profiler's accumulators, so it keeps its own counter; the CUDA
+// backend reads deltas through ggml_backend_sched_prof_ids_sync_us() and
+// bills them as a named subset of its scheduler-overhead figure. Parsed
+// once and clamped to {1, 2} like the other profiler translation units;
+// zero-cost when unset.
+static const int g_sched_prof_mode = [] {
+    const char * e = getenv("GGML_CUDA_PROFILE");
+    const int m = e ? atoi(e) : 0;
+    return (m == 1 || m == 2) ? m : 0;
+}();
+static std::atomic<int64_t> g_sched_prof_ids_sync_us{0};
+
+int64_t ggml_backend_sched_prof_ids_sync_us(void) {
+    return g_sched_prof_ids_sync_us.load(std::memory_order_relaxed);
+}
 
 struct ggml_backend_sched {
     bool is_reset; // true if the scheduler has been reset since the last graph split
@@ -3614,11 +3633,15 @@ static void ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
             // The input backend sync is deferred to here so the gather (which reads the static
             // host master, not the device `input_cpy`) does not pay it: on `-sm tensor` that
             // sync is a full meta synchronize (~1.5 ms/op when the pipeline is not drained).
+            const int64_t prof_ids_t0 = g_sched_prof_mode ? ggml_time_us() : 0;
             ggml_backend_synchronize(input_backend);
             if (ids_tensor != prev_ids_tensor) {
                 ids.resize(ggml_nbytes(ids_tensor) / sizeof(int32_t));
                 ggml_backend_tensor_get_async(ids_backend, ids_tensor, ids.data(), 0, ggml_nbytes(ids_tensor));
                 ggml_backend_synchronize(ids_backend);
+                if (prof_ids_t0) {
+                    g_sched_prof_ids_sync_us.fetch_add(ggml_time_us() - prof_ids_t0, std::memory_order_relaxed);
+                }
 
                 // find the used experts
                 used_ids.clear();
@@ -3632,6 +3655,8 @@ static void ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
                 }
 
                 prev_ids_tensor = ids_tensor;
+            } else if (prof_ids_t0) {
+                g_sched_prof_ids_sync_us.fetch_add(ggml_time_us() - prof_ids_t0, std::memory_order_relaxed);
             }
 
             // wip/moe-expert-cache: drive the backend's per-(layer, expert) residency

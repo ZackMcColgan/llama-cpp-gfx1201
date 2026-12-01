@@ -139,6 +139,9 @@ struct moe_cache_prof_t {
     int64_t host_prep_us   = 0;  // devremap_prep_locked
     int64_t host_fusion_us = 0;  // moe_cache_fusion_serve
     int64_t host_stage_us  = 0;  // moe_cache_stage_cold_begin
+    int64_t host_update_us      = 0;  // moe_cache_update_host (whole call)
+    int64_t host_update_fill_us = 0;  // moe_cache_update_host pass 1 (admissions/fills)
+    int64_t host_update_map_us  = 0;  // moe_cache_update_host pass 2 (remap build + upload)
     double  staging_gpu_ms = 0.0;
 };
 void moe_cache_profile_snapshot(moe_cache_prof_t * out);

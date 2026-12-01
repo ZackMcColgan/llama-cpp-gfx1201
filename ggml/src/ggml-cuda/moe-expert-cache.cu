@@ -1260,6 +1260,9 @@ static const int g_prof_mode_moe = [] {
 static int64_t g_prof_host_prep_us   = 0;
 static int64_t g_prof_host_fusion_us = 0;
 static int64_t g_prof_host_stage_us  = 0;
+static int64_t g_prof_host_update_us      = 0;
+static int64_t g_prof_host_update_fill_us = 0;
+static int64_t g_prof_host_update_map_us  = 0;
 static double  g_prof_staging_gpu_ms = 0.0;
 struct moe_prof_host_timer {
     int64_t * acc;
@@ -12917,6 +12920,7 @@ bool moe_cache_update_host(const ggml_tensor * weight, const ggml_tensor * weigh
                            int device, size_t slice_off, int split_axis,
                            const struct ggml_backend_moe_slice * slices, int n_slices) {
     g_routed_op_seen = true;
+    const moe_prof_host_timer prof_update_timer(&g_prof_host_update_us);
     // TODO #332: the first ROUTED op is the first moment a message is certainly not inside the `--fit`
     // probe's quiet log scope (the probe decodes nothing), so it reports what `parse_env()` buffered.
     env_log_flush();
@@ -13257,6 +13261,7 @@ bool moe_cache_update_host(const ggml_tensor * weight, const ggml_tensor * weigh
     t.cpu_split_has_hits   = false;
     t.cpu_split_has_misses = false;
     if (!cpu_split) {
+        const moe_prof_host_timer prof_fill_timer(&g_prof_host_update_fill_us);
         for (int32_t e : used) {
             bool cold = false;
             (void) access_locked(t, e, stream, used.data(), (int) used.size(), &cold);
@@ -13281,6 +13286,7 @@ bool moe_cache_update_host(const ggml_tensor * weight, const ggml_tensor * weigh
 
     // Pass 2: build the remap from the FINAL map.  Nothing evicts between here and the read.
     //
+    const moe_prof_host_timer prof_map_timer(&g_prof_host_update_map_us);
     const int  n_res_slots = t.slots;
     for (int64_t tok = 0; tok < n_tok; tok++) {
         for (int64_t j = 0; j < n_used; j++) {
@@ -14629,6 +14635,9 @@ void moe_cache_profile_snapshot(moe_cache_prof_t * out) {
     out->host_prep_us   = g_prof_host_prep_us;
     out->host_fusion_us = g_prof_host_fusion_us;
     out->host_stage_us  = g_prof_host_stage_us;
+    out->host_update_us      = g_prof_host_update_us;
+    out->host_update_fill_us = g_prof_host_update_fill_us;
+    out->host_update_map_us  = g_prof_host_update_map_us;
     out->staging_gpu_ms = g_prof_staging_gpu_ms;
 }
 

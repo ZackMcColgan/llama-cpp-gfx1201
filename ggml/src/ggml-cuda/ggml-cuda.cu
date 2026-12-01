@@ -7325,6 +7325,9 @@ struct ggml_cuda_prof_acc {
     double   chunk_span_ms = 0.0;
     int64_t  chunk_n = 0;
     int64_t  chunk_drops = 0;
+    int64_t  chunk_eager_n = 0;
+    int64_t  ids_sync0_us = 0;
+    double   harvest_ms = 0.0;
     int64_t  backend_wall_us = 0;
     int64_t  submit_us = 0;
     int64_t  prof_sync_us = 0;
@@ -7421,6 +7424,7 @@ static double ggml_cuda_prof_chunk_harvest(ggml_backend_cuda_context * cuda_ctx,
 static void ggml_cuda_prof_cycle_open() {
     g_prof_acc = ggml_cuda_prof_acc();
     g_prof_acc.open = true;
+    g_prof_acc.ids_sync0_us = ggml_backend_sched_prof_ids_sync_us();
     moe_cache_profile_snapshot(&g_prof_acc.cache0);
 }
 
@@ -7442,9 +7446,13 @@ void ggml_backend_cuda_profile_decode_end(const ggml_cuda_profile_cycle_info * i
     ggml_cuda_prof_acc & acc = g_prof_acc;
     acc.open = false;
 
+    double ids_sync_ms = 0.0;
     if (g_prof_mode == 2 && g_prof_ctx != nullptr) {
+        const int64_t prof_hv0 = ggml_time_us();
         acc.chunk_ms = ggml_cuda_prof_chunk_harvest(g_prof_ctx, &acc.chunk_n, &acc.chunk_drops, &acc.chunk_span_ms);
+        acc.harvest_ms = (double) (ggml_time_us() - prof_hv0) / 1000.0;
     }
+    ids_sync_ms = (double) (ggml_backend_sched_prof_ids_sync_us() - acc.ids_sync0_us) / 1000.0;
     moe_cache_prof_t c1;
     moe_cache_profile_snapshot(&c1);
     const moe_cache_prof_t & c0 = acc.cache0;
@@ -7454,7 +7462,11 @@ void ggml_backend_cuda_profile_decode_end(const ggml_cuda_profile_cycle_info * i
     const int64_t colds = c1.colds - c0.colds;
     const double cache_serve_ms = (double) ((c1.host_prep_us - c0.host_prep_us) +
                                             (c1.host_fusion_us - c0.host_fusion_us) +
-                                            (c1.host_stage_us - c0.host_stage_us)) / 1000.0;
+                                            (c1.host_stage_us - c0.host_stage_us) +
+                                            (c1.host_update_us - c0.host_update_us)) / 1000.0;
+    const double update_ms      = (double) (c1.host_update_us - c0.host_update_us) / 1000.0;
+    const double update_fill_ms = (double) (c1.host_update_fill_us - c0.host_update_fill_us) / 1000.0;
+    const double update_map_ms  = (double) (c1.host_update_map_us - c0.host_update_map_us) / 1000.0;
     acc.facet_ms[FACET_EXPERT_STAGING] = c1.staging_gpu_ms - c0.staging_gpu_ms;
 
     const double wall_ms = (double) info->wall_us / 1000.0;
@@ -7470,7 +7482,10 @@ void ggml_backend_cuda_profile_decode_end(const ggml_cuda_profile_cycle_info * i
     double gpu_accounted = 0.0;
     double submission_ms = 0.0;
     if (g_prof_mode == 1) {
-        gpu_accounted = facet_sum + acc.idle_gap_ms;
+        // FACET_EXPERT_STAGING is timed on the cache's side stream while the
+        // consuming node's span already waits for it: it overlaps the MoE
+        // facets, so it is reported as a side metric and never summed here.
+        gpu_accounted = facet_sum - acc.facet_ms[FACET_EXPERT_STAGING] + acc.idle_gap_ms;
         submission_ms = std::max(0.0, ((double) acc.submit_us - (double) acc.prof_sync_us) / 1000.0);
     } else {
         gpu_accounted = acc.chunk_ms;
@@ -7481,9 +7496,12 @@ void ggml_backend_cuda_profile_decode_end(const ggml_cuda_profile_cycle_info * i
     const double apply_ms = (double) info->apply_us / 1000.0;
     double residual_span_ms = residual_ms;
     if (g_prof_mode == 2) {
+        // With no chunks the span is undefined; the old fallback omitted the
+        // scheduler term and produced ~+95% residuals on eager-only cycles.
+        // Fall back to the serial identity, which accounts for every term.
         residual_span_ms = acc.chunk_n > 0
             ? wall_ms - acc.chunk_span_ms - build_ms - cache_serve_ms - apply_ms - tail_ms
-            : wall_ms - build_ms - cache_serve_ms - apply_ms - backend_ms - tail_ms;
+            : residual_ms;
     }
     const double pct = wall_ms > 0.0 ? 100.0 / wall_ms : 0.0;
 
@@ -7504,6 +7522,9 @@ void ggml_backend_cuda_profile_decode_end(const ggml_cuda_profile_cycle_info * i
             }
         }
         fprintf(stderr, "%-20s %8.2f ms (%5.1f%%)\n", "gpu_idle_gaps", acc.idle_gap_ms, acc.idle_gap_ms * pct);
+        fprintf(stderr, "%-20s %8.2f ms (%5.1f%%)  (side-stream overlap; excluded from the facet sum)\n",
+                "expert_staging_overlap", acc.facet_ms[FACET_EXPERT_STAGING],
+                acc.facet_ms[FACET_EXPERT_STAGING] * pct);
         if (!acc.other_top.empty()) {
             std::vector<std::pair<std::string, double>> top(acc.other_top.begin(), acc.other_top.end());
             std::sort(top.begin(), top.end(), [](const auto & a, const auto & b) { return a.second > b.second; });
@@ -7518,9 +7539,12 @@ void ggml_backend_cuda_profile_decode_end(const ggml_cuda_profile_cycle_info * i
                 acc.nodes_sum > 0 ? submission_ms * 1000.0 / (double) acc.nodes_sum : 0.0,
                 (long long) acc.nodes_sum);
     } else {
-        fprintf(stderr, "%-20s %8.2f ms (%5.1f%%)  chunks=%lld drops=%lld\n",
+        fprintf(stderr, "%-20s %8.2f ms (%5.1f%%)  chunks=%lld (graph=%lld eager=%lld) drops=%lld\n",
                 "gpu_graph_active", acc.chunk_ms, acc.chunk_ms * pct,
-                (long long) acc.chunk_n, (long long) acc.chunk_drops);
+                (long long) acc.chunk_n,
+                (long long) (acc.chunk_n - std::min(acc.chunk_eager_n, acc.chunk_n)),
+                (long long) acc.chunk_eager_n, (long long) acc.chunk_drops);
+        fprintf(stderr, "%-20s %8.2f ms (%5.1f%%)\n", "prof_harvest", acc.harvest_ms, acc.harvest_ms * pct);
         fprintf(stderr, "%-20s %8.2f ms (%5.1f%%)  starved=%.2f\n",
                 "gpu_graph_span", acc.chunk_span_ms, acc.chunk_span_ms * pct,
                 acc.chunk_span_ms - acc.chunk_ms);
@@ -7533,6 +7557,10 @@ void ggml_backend_cuda_profile_decode_end(const ggml_cuda_profile_cycle_info * i
     fprintf(stderr, "%-20s %8.2f ms (%5.1f%%)\n", "host_cache_serve", cache_serve_ms, cache_serve_ms * pct);
     fprintf(stderr, "%-20s %8.2f ms (%5.1f%%)\n", "host_submission", submission_ms, submission_ms * pct);
     fprintf(stderr, "%-20s %8.2f ms (%5.1f%%)\n", "host_sched_overhead", sched_ms, sched_ms * pct);
+    fprintf(stderr, "%-20s %8.2f ms (%5.1f%%)  (subset of host_sched_overhead)\n",
+            "host_ids_sync", ids_sync_ms, ids_sync_ms * pct);
+    fprintf(stderr, "%-20s %8.2f ms (%5.1f%%)  fill=%.2f map=%.2f (inside host_cache_serve)\n",
+            "host_cache_update", update_ms, update_ms * pct, update_fill_ms, update_map_ms);
     fprintf(stderr, "%-20s %8.2f ms (%5.1f%%)\n", "host_sampling", tail_ms, tail_ms * pct);
     fprintf(stderr, "%-20s %8.2f ms (%5.1f%%)\n", "residual_unaccounted", residual_ms, residual_ms * pct);
     if (g_prof_mode == 2) {
@@ -7554,10 +7582,22 @@ void ggml_backend_cuda_profile_decode_end(const ggml_cuda_profile_cycle_info * i
         fprintf(fp, "],\"idle_gap_ms\":%.3f,\"graph_active_ms\":%.3f,\"chunks\":%lld,\"chunk_drops\":%lld,"
                     "\"host_build_ms\":%.3f,\"host_cache_serve_ms\":%.3f,\"host_submission_ms\":%.3f,"
                     "\"host_sched_ms\":%.3f,\"host_sampling_ms\":%.3f,\"backend_ms\":%.3f,"
-                    "\"residual_ms\":%.3f,\"graph_span_ms\":%.3f,\"residual_span_ms\":%.3f,\"cold_mb\":%.2f,\"fill_mb\":%.2f,\"hits\":%lld,\"colds\":%lld}\n",
+                    "\"residual_ms\":%.3f,\"graph_span_ms\":%.3f,\"residual_span_ms\":%.3f,\"cold_mb\":%.2f,\"fill_mb\":%.2f,\"hits\":%lld,\"colds\":%lld,"
+                    "\"chunks_graph\":%lld,\"chunks_eager\":%lld,\"host_ids_sync_ms\":%.3f,"
+                    "\"host_update_ms\":%.3f,\"host_update_fill_ms\":%.3f,\"host_update_map_ms\":%.3f,"
+                    "\"harvest_ms\":%.3f,\"other_top\":{",
                 acc.idle_gap_ms, acc.chunk_ms, (long long) acc.chunk_n, (long long) acc.chunk_drops,
                 build_ms, cache_serve_ms, submission_ms, sched_ms, tail_ms, backend_ms,
-                residual_ms, acc.chunk_span_ms, residual_span_ms, cold_mb, fill_mb, (long long) hits, (long long) colds);
+                residual_ms, acc.chunk_span_ms, residual_span_ms, cold_mb, fill_mb, (long long) hits, (long long) colds,
+                (long long) (acc.chunk_n - std::min(acc.chunk_eager_n, acc.chunk_n)),
+                (long long) acc.chunk_eager_n, ids_sync_ms, update_ms, update_fill_ms, update_map_ms,
+                acc.harvest_ms);
+        bool prof_first_top = true;
+        for (const auto & [k, v] : acc.other_top) {
+            fprintf(fp, "%s\"%s\":%.3f", prof_first_top ? "" : ",", k.c_str(), v);
+            prof_first_top = false;
+        }
+        fprintf(fp, "}}\n");
         fflush(fp);
     }
 }
@@ -10815,8 +10855,16 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
 
     if (t_gc) { g_gc_pre_us += ggml_time_us() - t_gc; }
     if (g_prof_mode) { prof_t_pre = ggml_time_us(); }
+    // GGML_CUDA_PROFILE mode 2: an eager (non-graph) execution records no
+    // chunk pairs inside evaluate_and_capture, so bracket the whole call as
+    // one eager chunk. Graph executions keep their per-chunk pairs. Without
+    // this, eager GPU time is invisible to gpu_graph_active and its span is
+    // falsely reported as starved time.
+    const bool prof_eager_chunk = g_prof_mode == 2 && !use_cuda_graph;
+    if (prof_eager_chunk) { ggml_cuda_prof_chunk_begin(cuda_ctx); }
     ggml_cuda_graph_evaluate_and_capture(cuda_ctx, cgraph, use_cuda_graph, cuda_graph_update_required,
                                         use_cuda_graph ? graph : nullptr);
+    if (prof_eager_chunk) { ggml_cuda_prof_chunk_end(cuda_ctx); g_prof_acc.chunk_eager_n++; }
     cuda_ctx->capturing = false;
     if (g_prof_mode) { prof_t_eval_end = ggml_time_us(); }
     if (t_gc) { g_ev_rest_us += ggml_time_us() - g_loop_start; }

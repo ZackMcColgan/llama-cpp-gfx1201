@@ -794,7 +794,8 @@ static __global__ void mul_mat_vec_q_moe(
 // rest of the run instead of disturbing the serve path.
 static const int g_prof_mode_mmvq = [] {
     const char * e = getenv("GGML_CUDA_PROFILE");
-    return e ? atoi(e) : 0;
+    const int m = e ? atoi(e) : 0;
+    return (m == 1 || m == 2) ? m : 0;
 }();
 static constexpr int64_t GGML_PROF_PLAN_RING = 4096;
 static bool ggml_prof_ev_create(cudaEvent_t * e) {
