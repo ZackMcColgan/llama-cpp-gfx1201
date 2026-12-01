@@ -113,6 +113,87 @@ struct bounce_t {
     uint64_t    seq  = 0;   // acquisition order (the bounded ring waits on the oldest entry)
 };
 
+// Pinned host staging for the slot-remap upload (`remap_host` below).  hipMemcpyAsync from
+// pageable memory is effectively synchronous on WDDM (the driver stages and flushes a DMA
+// packet per call), and the remap upload fires once per split with a payload of a few hundred
+// bytes, so the staging lives in page-locked memory sized to the table's remap capacity.  If
+// the pin is refused, the buffer falls back to an ordinary pageable vector for the table's
+// lifetime: the upload still works, just at the old serialized cost, and startup never depends
+// on the pin succeeding.  The surface mirrors the std::vector operations the call sites use.
+struct remap_staging_t {
+    int32_t *            pinned      = nullptr;   // cudaMallocHost storage, `pinned_cap` elements
+    int64_t              pinned_cap  = 0;
+    bool                 pin_refused = false;
+    std::vector<int32_t> pageable;                // fallback storage; its size IS the capacity there
+    int64_t              len         = 0;         // logical size, mirroring std::vector::size()
+
+    int64_t capacity() const { return pinned != nullptr ? pinned_cap : (int64_t) pageable.size(); }
+    size_t  size() const { return (size_t) len; }
+    int32_t * data() { return pinned != nullptr ? pinned : pageable.data(); }
+    const int32_t * data() const { return pinned != nullptr ? pinned : pageable.data(); }
+    int32_t * begin() { return data(); }
+    int32_t * end() { return data() + len; }
+    const int32_t * begin() const { return data(); }
+    const int32_t * end() const { return data() + len; }
+    int32_t & operator[](size_t i) { return data()[i]; }
+    const int32_t & operator[](size_t i) const { return data()[i]; }
+    void clear() { len = 0; }
+
+    // Grow the backing store to at least `cap` elements, preserving the logical contents.
+    // Called wherever the device remap buffer's capacity is set, so the host capacity always
+    // mirrors `remap_cap`; the decode path only ever resizes within that capacity.
+    void ensure_cap(int64_t cap) {
+        if (cap <= capacity()) {
+            return;
+        }
+        if (!pin_refused) {
+            int32_t * np = nullptr;
+            if (cudaMallocHost((void **) &np, (size_t) cap * sizeof(int32_t)) == cudaSuccess && np != nullptr) {
+                if (len > 0) {
+                    std::copy(data(), data() + (size_t) len, np);
+                }
+                if (pinned != nullptr) {
+                    (void) cudaFreeHost(pinned);
+                }
+                pinned     = np;
+                pinned_cap = cap;
+                pageable.clear();
+                return;
+            }
+            (void) cudaGetLastError();   // fail soft: pageable staging from here on
+            pin_refused = true;
+            fprintf(stderr, "moe-expert-cache: remap staging pin refused; falling back to pageable staging\n");
+            fflush(stderr);
+            if (pinned != nullptr) {   // migrate the live contents before dropping the pin
+                pageable.assign(pinned, pinned + (size_t) len);
+                (void) cudaFreeHost(pinned);
+                pinned     = nullptr;
+                pinned_cap = 0;
+            }
+        }
+        if ((int64_t) pageable.size() < cap) {
+            pageable.resize((size_t) cap);
+        }
+    }
+
+    void resize(size_t want) {
+        ensure_cap((int64_t) want);
+        len = (int64_t) want;
+    }
+
+    // Free the backing store (mirrors the `remap_dev` free in free_table_buffers_locked).
+    void release() {
+        if (pinned != nullptr) {
+            (void) cudaFreeHost(pinned);
+            pinned = nullptr;
+        }
+        pinned_cap  = 0;
+        pin_refused = false;
+        pageable.clear();
+        len = 0;
+    }
+};
+
 struct table_t {
     int         layer       = -1;
     std::string role;
@@ -229,7 +310,7 @@ struct table_t {
     int64_t     remap_cap   = 0;        // capacity in int32 elements
     int64_t     remap_n_used= 0;
     int64_t     remap_n_tok = 0;
-    std::vector<int32_t> remap_host;    // persistent staging (the async H2D must not race its source)
+    remap_staging_t remap_host;    // persistent pinned staging (the async H2D must not race its source)
     std::vector<int32_t> hook_experts;  // the routing the hook last consumed (read-check only)
     bool        cpu_split_has_hits   = false;
     bool        cpu_split_has_misses = false;
@@ -6780,6 +6861,7 @@ static void free_table_buffers_locked(table_t & t) {
         t.arena = nullptr;
     }
     if (t.remap_dev != nullptr){ (void) cudaFree(t.remap_dev); t.remap_dev = nullptr; }
+    t.remap_host.release();
     devremap_free_locked(t);
     if (t.prs_dev != nullptr) { (void) cudaFree(t.prs_dev); t.prs_dev = nullptr; }
     t.prs_n = 0; t.prs_gen = 0; t.prs_arena = nullptr; t.prs_slots = 0;
@@ -6957,6 +7039,7 @@ void alloc_table_locked(table_t & t, int slots) {
         const int64_t cap = (int64_t) t.n_experts * 8;
         if (cudaMalloc((void **) &t.remap_dev, (size_t) cap * sizeof(int32_t)) == cudaSuccess) {
             t.remap_cap = cap;
+            t.remap_host.ensure_cap(cap);
         } else {
             (void) cudaGetLastError();   // fail soft: the hook falls back to the full-table path
             t.remap_dev = nullptr;
@@ -12748,6 +12831,7 @@ static bool pf_in_place_locked(table_t & t, int table, const ggml_tensor * weigh
         }
         t.remap_dev = (int32_t *) nd;
         t.remap_cap = cap;
+        t.remap_host.ensure_cap(cap);
         g_write_seq++;
     }
     if (t.remap_host.size() < (size_t) n) {
@@ -13160,6 +13244,7 @@ bool moe_cache_update_host(const ggml_tensor * weight, const ggml_tensor * weigh
         const int64_t cap = (int64_t) t.n_experts * 8;
         if (cudaMalloc((void **) &t.remap_dev, (size_t) cap * sizeof(int32_t)) == cudaSuccess) {
             t.remap_cap = cap;
+            t.remap_host.ensure_cap(cap);
         } else {
             (void) cudaGetLastError();
             t.remap_dev = nullptr;
@@ -13186,7 +13271,7 @@ bool moe_cache_update_host(const ggml_tensor * weight, const ggml_tensor * weigh
         return *(const int32_t *) ((const char *) ids + (size_t) tok * ids_nb1 + (size_t) j * ids_nb0);
     };
 
-    std::vector<int32_t> & remap = t.remap_host;
+    remap_staging_t & remap = t.remap_host;
     if (remap.size() < (size_t) n_used * n_tok) {
         remap.resize((size_t) n_used * n_tok);
     }
