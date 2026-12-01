@@ -787,6 +787,63 @@ static __global__ void mul_mat_vec_q_moe(
     }
 }
 
+// GGML_CUDA_PROFILE=1: dedup plan kernel timing. A ring of event pairs is
+// recorded around each plan-kernel launch (same stream as the serve); the
+// backend's per-op post-pass sums the pairs belonging to each node after it
+// synchronizes the stream. Any event failure disables the bracket for the
+// rest of the run instead of disturbing the serve path.
+static const int g_prof_mode_mmvq = [] {
+    const char * e = getenv("GGML_CUDA_PROFILE");
+    return e ? atoi(e) : 0;
+}();
+static constexpr int64_t GGML_PROF_PLAN_RING = 4096;
+static bool ggml_prof_ev_create(cudaEvent_t * e) {
+#if defined(GGML_USE_HIP)
+    return hipEventCreate((hipEvent_t *) e) == hipSuccess;
+#else
+    return cudaEventCreate(e) == cudaSuccess;
+#endif
+}
+static bool ggml_prof_ev_record(cudaEvent_t e, cudaStream_t s) {
+#if defined(GGML_USE_HIP)
+    return hipEventRecord((hipEvent_t) e, (hipStream_t) s) == hipSuccess;
+#else
+    return cudaEventRecord(e, s) == cudaSuccess;
+#endif
+}
+static cudaEvent_t g_prof_plan_ev0[GGML_PROF_PLAN_RING];
+static cudaEvent_t g_prof_plan_ev1[GGML_PROF_PLAN_RING];
+static int64_t     g_prof_plan_head = 0;
+static bool        g_prof_plan_ok   = true;
+
+int64_t ggml_cuda_prof_plan_count() {
+    return g_prof_plan_head;
+}
+
+double ggml_cuda_prof_plan_elapsed(int64_t begin_idx, int64_t end_idx) {
+    if (begin_idx < 0 || end_idx <= begin_idx || end_idx - begin_idx > GGML_PROF_PLAN_RING) {
+        return 0.0;
+    }
+    double ms = 0.0;
+    for (int64_t i = begin_idx; i < end_idx; ++i) {
+        const size_t s = (size_t) (i % GGML_PROF_PLAN_RING);
+        if (g_prof_plan_ev0[s] == nullptr || g_prof_plan_ev1[s] == nullptr) {
+            continue;
+        }
+        float v = 0.0f;
+#if defined(GGML_USE_HIP)
+        if (hipEventElapsedTime(&v, (hipEvent_t) g_prof_plan_ev0[s], (hipEvent_t) g_prof_plan_ev1[s]) == hipSuccess) {
+            ms += (double) v;
+        }
+#else
+        if (cudaEventElapsedTime(&v, g_prof_plan_ev0[s], g_prof_plan_ev1[s]) == cudaSuccess) {
+            ms += (double) v;
+        }
+#endif
+    }
+    return ms;
+}
+
 template <ggml_type type>
 void mul_mat_vec_q_moe_launch(
         const void * vx, const void * vy, const int32_t * ids, const ggml_cuda_mm_fusion_args_device fusion, float * dst,
@@ -921,9 +978,31 @@ void mul_mat_vec_q_moe_launch(
     if (grouped_wanted) {
         moe_verify_plan_buf_t * pb = moe_verify_plan_ensure(dev, moe_stream_capturing(stream));
         if (pb != nullptr) {
+            const bool prof_plan = g_prof_mode_mmvq == 1 && g_prof_plan_ok;
+            const size_t prof_slot = prof_plan ? (size_t) (g_prof_plan_head % GGML_PROF_PLAN_RING) : 0;
+            if (prof_plan) {
+                if (g_prof_plan_ev0[prof_slot] == nullptr &&
+                    (!ggml_prof_ev_create(&g_prof_plan_ev0[prof_slot]) ||
+                     !ggml_prof_ev_create(&g_prof_plan_ev1[prof_slot]))) {
+                    (void) cudaGetLastError();
+                    g_prof_plan_ok = false;
+                }
+                if (g_prof_plan_ok && !ggml_prof_ev_record(g_prof_plan_ev0[prof_slot], stream)) {
+                    (void) cudaGetLastError();
+                    g_prof_plan_ok = false;
+                }
+            }
             moe_verify_dedup_plan_kernel<<<1, 32, 0, stream>>>(
                 ids, (uint32_t) nchannels_dst, ncols_dst, ids_stride,
                 pb->d_expert, pb->d_offset, pb->d_count, pb->d_pairs, pb->d_ngrp);
+            if (prof_plan && g_prof_plan_ok) {
+                if (ggml_prof_ev_record(g_prof_plan_ev1[prof_slot], stream)) {
+                    g_prof_plan_head++;
+                } else {
+                    (void) cudaGetLastError();
+                    g_prof_plan_ok = false;
+                }
+            }
 #if defined(GGML_CUDA_TQ_SHARED_LUT) && !defined(GGML_CUDA_TQ_F32_DOT)
             // Step 2: short-K trellis ops (down) go to the multi-warp kernel:
             // one shared-LUT load per W_WARPS row slices instead of per block.

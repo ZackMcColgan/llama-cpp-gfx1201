@@ -128,6 +128,28 @@ void moe_cache_set_extra_reserve(int device, size_t bytes);
 // whole-process activity during the turn.
 bool moe_cache_get_stats(int64_t * hits, int64_t * misses, int64_t * arena_bytes);
 
+// GGML_CUDA_PROFILE (full-engine profiler): cumulative cache counters, host time
+// spent inside the three serve functions, and GPU time in the cold-stage kernels.
+// The backend snapshots at cycle open/close and prints the deltas.
+struct moe_cache_prof_t {
+    int64_t cold_bytes     = 0;
+    int64_t fill_bytes     = 0;
+    int64_t hits           = 0;
+    int64_t colds          = 0;
+    int64_t host_prep_us   = 0;  // devremap_prep_locked
+    int64_t host_fusion_us = 0;  // moe_cache_fusion_serve
+    int64_t host_stage_us  = 0;  // moe_cache_stage_cold_begin
+    double  staging_gpu_ms = 0.0;
+};
+void moe_cache_profile_snapshot(moe_cache_prof_t * out);
+
+// GGML_CUDA_PROFILE=1 hooks for the verify dedup plan kernel (implemented in
+// mmvq-moe.cu): plan_count() is the number of plan-kernel brackets begun so
+// far; plan_elapsed(b, e) sums the GPU ms of brackets [b, e) once the stream
+// has been synchronized.
+int64_t ggml_cuda_prof_plan_count();
+double  ggml_cuda_prof_plan_elapsed(int64_t begin_idx, int64_t end_idx);
+
 // wip/flash-next-prefill: the RESIDENT expert bytes, lock-free, for the slab's own stats line.
 // `moe_cache_get_stats` gives the same figure but takes the cache mutex, and the cache calls INTO the slab
 // with that mutex held, so a slab->cache take would invert the order.  This reads an atomic mirror that the

@@ -1249,6 +1249,24 @@ int64_t                             g_acc_fills       = 0;
 int64_t                             g_acc_colds       = 0;
 int64_t                             g_fill_bytes      = 0;
 int64_t                             g_cold_bytes      = 0;
+
+// GGML_CUDA_PROFILE: host time inside the three serve functions + GPU time in
+// the cold-stage kernels (harvested lazily by moe_cache_profile_snapshot).
+static const int g_prof_mode_moe = [] {
+    const char * e = getenv("GGML_CUDA_PROFILE");
+    const int m = e ? atoi(e) : 0;
+    return (m == 1 || m == 2) ? m : 0;
+}();
+static int64_t g_prof_host_prep_us   = 0;
+static int64_t g_prof_host_fusion_us = 0;
+static int64_t g_prof_host_stage_us  = 0;
+static double  g_prof_staging_gpu_ms = 0.0;
+struct moe_prof_host_timer {
+    int64_t * acc;
+    int64_t   t0;
+    explicit moe_prof_host_timer(int64_t * a) : acc(a), t0(g_prof_mode_moe ? ggml_time_us() : 0) {}
+    ~moe_prof_host_timer() { if (t0) { *acc += ggml_time_us() - t0; } }
+};
 // issue #274: fills whose source could not be resolved/filled.  A failed fill is rolled back (the slot is
 // NOT resident) and the routed op is declined, so this is counted separately from `g_acc_fills`.
 int64_t                             g_fill_fail       = 0;
@@ -14050,6 +14068,7 @@ static bool devremap_ok_locked(const table_t & t, int64_t n_used, int64_t n_tok,
 
 // The one-call-late policy and the map upload for one table.  False: decline (the eager path serves the input).
 static bool devremap_prep_locked(table_t & t, int table_id, void * stream) {
+    const moe_prof_host_timer prof_timer(&g_prof_host_prep_us);
     if (t.dr_device < 0 && !devremap_alloc_locked(t)) {
         return false;
     }
@@ -14338,6 +14357,13 @@ struct cold_stage_ring_t {
     cudaEvent_t  ev_in        = nullptr;
     cudaEvent_t  ev_out       = nullptr;
     bool         failed       = false;
+    // GGML_CUDA_PROFILE: timing-event ring around the stage plan+copy kernels
+    // (ev_in/ev_out above are timing-disabled and cannot be reused). Pairs are
+    // recorded on the stage stream and harvested by the profile snapshot.
+    cudaEvent_t  prof_ev0[256] = {};
+    cudaEvent_t  prof_ev1[256] = {};
+    size_t       prof_head     = 0;  // pairs recorded (monotonic)
+    size_t       prof_tail     = 0;  // pairs harvested (monotonic)
 };
 static cold_stage_ring_t g_cold_stage[GGML_CUDA_MAX_DEVICES];
 static bool              g_cold_stage_on = [] {
@@ -14441,6 +14467,7 @@ bool moe_cache_stage_cold_begin(
         uint32_t ids_stride, const void * cold_base, int64_t n_res_cold, size_t cold_channel_bytes,
         size_t expert_bytes, void * compute_stream,
         void ** out_stage_base, const int32_t ** out_stage_ids, void ** out_ev_ready) {
+    const moe_prof_host_timer prof_timer(&g_prof_host_stage_us);
     if (moe_cache_cpu_split_enabled()) {
         return false;
     }
@@ -14503,12 +14530,41 @@ bool moe_cache_stage_cold_begin(
         }
         stage_s = r.stage_stream;
     }
+    // GGML_CUDA_PROFILE: bracket the stage kernels on the stage stream. Skipped
+    // during capture (the events would be captured into the graph; in graph mode
+    // the chunk boundary events already cover this time).
+    bool prof_stage = false;
+    size_t prof_slot = 0;
+    if (g_prof_mode_moe > 0 && !capturing) {
+        prof_slot = r.prof_head % 256;
+        if (r.prof_ev0[prof_slot] == nullptr) {
+            if (cudaEventCreateWithFlags(&r.prof_ev0[prof_slot], 0) != cudaSuccess ||
+                cudaEventCreateWithFlags(&r.prof_ev1[prof_slot], 0) != cudaSuccess) {
+                (void) cudaGetLastError();
+                r.prof_ev0[prof_slot] = nullptr;
+                r.prof_ev1[prof_slot] = nullptr;
+            }
+        }
+        if (r.prof_ev0[prof_slot] != nullptr &&
+            cudaEventRecord(r.prof_ev0[prof_slot], stage_s) == cudaSuccess) {
+            prof_stage = true;
+        } else {
+            (void) cudaGetLastError();
+        }
+    }
     cold_stage_plan_kernel<<<1, 32, 0, stage_s>>>(
             ids, nchannels_dst, ncols_dst, ids_stride, (int32_t) n_res_cold,
             r.stage_ids, r.stage_count);
     cold_stage_copy_kernel<<<MOE_COLD_STAGE_SLOTS, 256, 0, stage_s>>>(
             (char *) r.buf, (const char *) cold_base, r.stage_ids, r.stage_count,
             cold_channel_bytes, expert_bytes);
+    if (prof_stage) {
+        if (cudaEventRecord(r.prof_ev1[prof_slot], stage_s) == cudaSuccess) {
+            r.prof_head++;
+        } else {
+            (void) cudaGetLastError();
+        }
+    }
     if (!capturing) {
         if (cudaEventRecord(r.ev_out, stage_s) != cudaSuccess) {
             (void) cudaGetLastError();
@@ -14521,6 +14577,59 @@ bool moe_cache_stage_cold_begin(
     *out_stage_base = r.buf;
     *out_stage_ids  = r.stage_ids;
     return true;
+}
+
+// GGML_CUDA_PROFILE: cumulative snapshot. The staging harvest walks each
+// device's profiler ring in stream order and stops at the first pair whose
+// end event has not completed yet, so it never blocks.
+void moe_cache_profile_snapshot(moe_cache_prof_t * out) {
+    if (out == nullptr) {
+        return;
+    }
+    if (g_prof_mode_moe > 0) {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        for (int d = 0; d < GGML_CUDA_MAX_DEVICES; ++d) {
+            cold_stage_ring_t & r = g_cold_stage[d];
+            if (r.prof_head - r.prof_tail > 256) {
+                r.prof_tail = r.prof_head - 256;  // stale pairs were overwritten; drop them
+            }
+            while (r.prof_tail < r.prof_head) {
+                const size_t slot = r.prof_tail % 256;
+                cudaEvent_t e0 = r.prof_ev0[slot];
+                cudaEvent_t e1 = r.prof_ev1[slot];
+                if (e0 == nullptr || e1 == nullptr) {
+                    r.prof_tail++;
+                    continue;
+                }
+#if defined(GGML_USE_HIP)
+                if (hipEventQuery((hipEvent_t) e1) != hipSuccess) {
+                    break;
+                }
+                float ms = 0.0f;
+                if (hipEventElapsedTime(&ms, (hipEvent_t) e0, (hipEvent_t) e1) == hipSuccess) {
+                    g_prof_staging_gpu_ms += (double) ms;
+                }
+#else
+                if (cudaEventQuery(e1) != cudaSuccess) {
+                    break;
+                }
+                float ms = 0.0f;
+                if (cudaEventElapsedTime(&ms, e0, e1) == cudaSuccess) {
+                    g_prof_staging_gpu_ms += (double) ms;
+                }
+#endif
+                r.prof_tail++;
+            }
+        }
+    }
+    out->cold_bytes     = g_cold_bytes;
+    out->fill_bytes     = g_fill_bytes;
+    out->hits           = g_acc_hits;
+    out->colds          = g_acc_colds;
+    out->host_prep_us   = g_prof_host_prep_us;
+    out->host_fusion_us = g_prof_host_fusion_us;
+    out->host_stage_us  = g_prof_host_stage_us;
+    out->staging_gpu_ms = g_prof_staging_gpu_ms;
 }
 
 bool moe_cache_get_cold(const void * arena, void ** cold_base, int64_t * n_res,
@@ -14732,6 +14841,7 @@ moe_cache_serve_status moe_cache_fusion_serve(const ggml_tensor * op, const ggml
                                              int device, void * stream,
                                              ggml_tensor * src0_cpy, ggml_tensor * ids_cpy, ggml_tensor * gate_cpy,
                                              ggml_tensor * gate_ids_cpy) {
+    const moe_prof_host_timer prof_timer(&g_prof_host_fusion_us);
     if (!g_enabled || src0 == nullptr || ids == nullptr) {
         return MOE_CACHE_SERVE_NONE;
     }

@@ -6,6 +6,7 @@
 #include "ggml.h"
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
+#include "ggml-cuda.h"
 #include "llama-arch.h"
 #include "llama-graph.h"
 #include "llama-impl.h"
@@ -2896,7 +2897,20 @@ bool llama_context::set_adapter_cvec(
     // one), so 512 MiB is comfortably below anything worth reclaiming.
     static const size_t GGML_DROP_RESERVE_SLACK_BYTES = (size_t) 512 << 20;
 
+// GGML_CUDA_PROFILE host brackets (systems design Part A): segment times are
+// accumulated here inside process_ubatch and consumed by decode() at the end
+// of each call. Zero cost when the env is unset.
+static const int g_llama_prof_mode = [] {
+    const char * e = getenv("GGML_CUDA_PROFILE");
+    const int m = e ? atoi(e) : 0;
+    return (m == 1 || m == 2) ? m : 0;
+}();
+static int64_t g_llama_prof_apply_us   = 0;
+static int64_t g_llama_prof_build_us   = 0;
+static int64_t g_llama_prof_compute_us = 0;
+
 llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret) {
+    const int64_t prof_t0 = g_llama_prof_mode ? ggml_time_us() : 0;
     if (mctx && !mctx->apply()) {
         LLAMA_LOG_ERROR("%s: failed to apply memory context\n", __func__);
         ret = GGML_STATUS_FAILED;
@@ -3220,7 +3234,11 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
         //const auto t_start_us = ggml_time_us();
 
+        const int64_t prof_tb0 = g_llama_prof_mode ? ggml_time_us() : 0;
+        if (prof_tb0) { g_llama_prof_apply_us += prof_tb0 - prof_t0; }
         gf = model.build_graph(gparams);
+        const int64_t prof_tb1 = g_llama_prof_mode ? ggml_time_us() : 0;
+        if (prof_tb1) { g_llama_prof_build_us += prof_tb1 - prof_tb0; }
 
         //LLAMA_LOG_INFO("graph build time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
 
@@ -3243,7 +3261,10 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
                 ggml_backend_dev_slab_compute_plain(d.dev, sched_alt_in_use || graph_slot_cur != 0);
             }
         }
+        const int64_t prof_ta0 = g_llama_prof_mode ? ggml_time_us() : 0;
+        if (prof_ta0) { g_llama_prof_apply_us += prof_ta0 - prof_tb1; }
         const bool alloc_ok = ggml_backend_sched_alloc_graph(sched.get(), gf);
+        if (prof_ta0) { g_llama_prof_build_us += ggml_time_us() - prof_ta0; }
         if (is_draft || graph_slot_cur != 0) {
             for (const auto & d : model.devices) {
                 if (is_draft) {
@@ -3266,12 +3287,16 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         //const auto t_start_us = ggml_time_us();
 
         // FIXME this call causes a crash if any model inputs were not used in the graph and were therefore not allocated
+        const int64_t prof_ti0 = g_llama_prof_mode ? ggml_time_us() : 0;
         res->set_inputs(&ubatch);
+        if (prof_ti0) { g_llama_prof_apply_us += ggml_time_us() - prof_ti0; }
 
         //LLAMA_LOG_INFO("graph set inputs time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
     }
 
+    const int64_t prof_tc0 = g_llama_prof_mode ? ggml_time_us() : 0;
     const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
+    if (prof_tc0) { g_llama_prof_compute_us += ggml_time_us() - prof_tc0; }
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: failed to compute graph, compute status: %d\n", __func__, status);
         ret = status;
@@ -3552,6 +3577,13 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     if (!memory) {
         LLAMA_LOG_DEBUG("%s: cannot decode batches with this context (calling encode() instead)\n", __func__);
         return encode(batch_inp);
+    }
+
+    const int64_t prof_wall0 = g_llama_prof_mode ? ggml_time_us() : 0;
+    if (g_llama_prof_mode) {
+        g_llama_prof_apply_us   = 0;
+        g_llama_prof_build_us   = 0;
+        g_llama_prof_compute_us = 0;
     }
 
     if (batch_inp.tokens.empty()) {
@@ -4052,6 +4084,8 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         }
     } while (true);
 
+    const int64_t prof_tail0 = g_llama_prof_mode ? ggml_time_us() : 0;
+
     if (layer_inp_dev && ev_layer_inp_written) {
         ggml_backend_event_record(ev_layer_inp_written.get(), layer_inp_backend);
     }
@@ -4128,6 +4162,18 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
     // wait for the computation to finish (automatically done when obtaining the model output)
     //synchronize();
+
+    if (g_llama_prof_mode) {
+        ggml_cuda_profile_cycle_info prof_info = {};
+        prof_info.wall_us         = ggml_time_us() - prof_wall0;
+        prof_info.build_us        = g_llama_prof_build_us;
+        prof_info.apply_us        = g_llama_prof_apply_us;
+        prof_info.compute_call_us = g_llama_prof_compute_us;
+        prof_info.tail_us         = ggml_time_us() - prof_tail0;
+        prof_info.n_tokens        = (int32_t) batch_inp.tokens.size();
+        prof_info.n_ctx           = (int32_t) cparams.n_ctx;
+        ggml_backend_cuda_profile_decode_end(&prof_info);
+    }
 
     return 0;
 }

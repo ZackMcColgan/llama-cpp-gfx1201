@@ -56,6 +56,21 @@ GGML_BACKEND_API ggml_backend_reg_t ggml_backend_cuda_reg(void);
 GGML_BACKEND_API int  ggml_backend_cuda_transport_bufs(void);
 GGML_BACKEND_API void ggml_backend_cuda_transport_bufs_set(int n);
 
+// GGML_CUDA_PROFILE (full-engine profiler): llama-context reports one decode
+// cycle's host brackets at the end of each decode() call; the CUDA backend
+// holds the GPU facet accumulators and prints the PROFILE_CYCLE table.
+// Compiled in unconditionally; a no-op unless GGML_CUDA_PROFILE is 1 or 2.
+struct ggml_cuda_profile_cycle_info {
+    int64_t wall_us;          // whole decode() call
+    int64_t build_us;         // graph build + scheduler alloc, summed over ubatches
+    int64_t apply_us;         // memory apply + input upload + inter-segment host time
+    int64_t compute_call_us;  // time inside llama_context::graph_compute calls
+    int64_t tail_us;          // output mapping / sampler tail after the ubatch loop
+    int32_t n_tokens;         // batch width of the decode call
+    int32_t n_ctx;            // context size of the calling context
+};
+GGML_BACKEND_API void ggml_backend_cuda_profile_decode_end(const struct ggml_cuda_profile_cycle_info * info);
+
 #ifdef  __cplusplus
 }
 #endif

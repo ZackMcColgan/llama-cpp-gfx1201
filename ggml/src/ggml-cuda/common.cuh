@@ -1831,6 +1831,18 @@ struct ggml_backend_cuda_context {
     std::string name;
     cudaEvent_t copy_event = nullptr;
 
+    // GGML_CUDA_PROFILE persistent events (profiler in ggml-cuda.cu): created
+    // lazily, sized monotonically, destroyed only with the context. prof_ev0/1
+    // bracket graph nodes in eager-facet mode; prof_chunk_ev is the ring of
+    // graph-chunk boundary event pairs used in graph-boundary mode
+    // (2 * GGML_CUDA_PROF_CHUNK_RING entries; head/tail are monotonic pair
+    // counters, the slot is counter % ring).
+    std::vector<cudaEvent_t> prof_ev0;
+    std::vector<cudaEvent_t> prof_ev1;
+    std::vector<cudaEvent_t> prof_chunk_ev;
+    size_t prof_chunk_head = 0;
+    size_t prof_chunk_tail = 0;
+
     // Host-pinned ring for the strided splice H2D (see `ggml_backend_cuda_set_tensor_2d_async`,
     // `stride_tensor == size && n_copies > 1`).  Owned by the context so the events and pinned
     // buffers are torn down with its streams.  A function-local static ring outlived a *temporary*
