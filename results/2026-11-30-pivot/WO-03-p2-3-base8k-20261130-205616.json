@@ -1,0 +1,14 @@
+﻿{
+    "work_order":  "WO-03",
+    "step_id":  "p2-3-base8k",
+    "git_sha":  "99e4e22b48f8c2f2184eb30da9b0a138219d33cb",
+    "pre_vram_mib":  2757,
+    "script":  "C:\\Users\\zackm\\p23-base8k-gate.ps1",
+    "args":  "",
+    "exit_code":  null,
+    "elapsed_s":  328,
+    "verdict":  "RAN",
+    "strata_restarted_healthy":  true,
+    "log":  "C:\\Users\\zackm\\gate-results\\WO-03-p2-3-base8k-20261130-205616.log",
+    "timestamp":  "20261130-205616"
+}

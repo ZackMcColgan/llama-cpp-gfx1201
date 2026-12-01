@@ -1,0 +1,14 @@
+﻿{
+    "work_order":  "PIVOT-1",
+    "step_id":  "pivot1-gate2",
+    "git_sha":  "99e4e22b48f8c2f2184eb30da9b0a138219d33cb",
+    "pre_vram_mib":  2757,
+    "script":  "C:\\Users\\zackm\\p1-gate2.ps1",
+    "args":  "",
+    "exit_code":  null,
+    "elapsed_s":  858,
+    "verdict":  "RAN",
+    "strata_restarted_healthy":  true,
+    "log":  "C:\\Users\\zackm\\gate-results\\PIVOT-1-pivot1-gate2-20261130-225117.log",
+    "timestamp":  "20261130-225117"
+}

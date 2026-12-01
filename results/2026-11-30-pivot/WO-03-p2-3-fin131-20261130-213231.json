@@ -1,0 +1,14 @@
+﻿{
+    "work_order":  "WO-03",
+    "step_id":  "p2-3-fin131",
+    "git_sha":  "99e4e22b48f8c2f2184eb30da9b0a138219d33cb",
+    "pre_vram_mib":  2757,
+    "script":  "C:\\Users\\zackm\\p23-fin131-gate.ps1",
+    "args":  "",
+    "exit_code":  null,
+    "elapsed_s":  573,
+    "verdict":  "RAN",
+    "strata_restarted_healthy":  true,
+    "log":  "C:\\Users\\zackm\\gate-results\\WO-03-p2-3-fin131-20261130-213231.log",
+    "timestamp":  "20261130-213231"
+}
