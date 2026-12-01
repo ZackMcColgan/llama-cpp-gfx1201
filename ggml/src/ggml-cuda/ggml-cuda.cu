@@ -7464,6 +7464,7 @@ void ggml_backend_cuda_profile_decode_end(const ggml_cuda_profile_cycle_info * i
                                             (c1.host_fusion_us - c0.host_fusion_us) +
                                             (c1.host_stage_us - c0.host_stage_us) +
                                             (c1.host_update_us - c0.host_update_us)) / 1000.0;
+    const double prep_ms        = (double) (c1.host_prep_us - c0.host_prep_us) / 1000.0;
     const double update_ms      = (double) (c1.host_update_us - c0.host_update_us) / 1000.0;
     const double update_fill_ms = (double) (c1.host_update_fill_us - c0.host_update_fill_us) / 1000.0;
     const double update_map_ms  = (double) (c1.host_update_map_us - c0.host_update_map_us) / 1000.0;
@@ -7474,7 +7475,8 @@ void ggml_backend_cuda_profile_decode_end(const ggml_cuda_profile_cycle_info * i
     const double tail_ms = (double) info->tail_us / 1000.0;
     const double backend_ms = (double) acc.backend_wall_us / 1000.0;
     const double sched_ms = (double) info->apply_us / 1000.0 +
-        (double) std::max<int64_t>(0, info->compute_call_us - acc.backend_wall_us) / 1000.0;
+        (double) std::max<int64_t>(0, info->compute_call_us - acc.backend_wall_us) / 1000.0 -
+        (update_ms + prep_ms);
     double facet_sum = 0.0;
     for (int f = 0; f < FACET_COUNT; ++f) {
         facet_sum += acc.facet_ms[f];
@@ -7500,7 +7502,7 @@ void ggml_backend_cuda_profile_decode_end(const ggml_cuda_profile_cycle_info * i
         // scheduler term and produced ~+95% residuals on eager-only cycles.
         // Fall back to the serial identity, which accounts for every term.
         residual_span_ms = acc.chunk_n > 0
-            ? wall_ms - acc.chunk_span_ms - build_ms - cache_serve_ms - apply_ms - tail_ms
+            ? wall_ms - acc.chunk_span_ms - build_ms - apply_ms - tail_ms
             : residual_ms;
     }
     const double pct = wall_ms > 0.0 ? 100.0 / wall_ms : 0.0;
