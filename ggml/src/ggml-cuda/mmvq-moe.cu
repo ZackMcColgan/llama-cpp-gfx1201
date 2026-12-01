@@ -13,12 +13,13 @@
 // Verify-batch expert deduplication (Rank 4): groups (channel_dst, token_idx) entries that hit
 // the same expert so each distinct expert is loaded once across all T verify tokens.
 struct moe_verify_plan_buf_t {
-    int32_t * d_expert = nullptr; // [256]
-    int32_t * d_offset = nullptr; // [256]
-    int32_t * d_count  = nullptr; // [256]
-    int32_t * d_pairs  = nullptr; // [256]
-    int32_t * d_ngrp   = nullptr; // [1]
-    bool      failed   = false;
+    int32_t * d_expert      = nullptr; // [256]
+    int32_t * d_gate_expert = nullptr; // [256]
+    int32_t * d_offset      = nullptr; // [256]
+    int32_t * d_count       = nullptr; // [256]
+    int32_t * d_pairs       = nullptr; // [256]
+    int32_t * d_ngrp        = nullptr; // [1]
+    bool      failed        = false;
 };
 static moe_verify_plan_buf_t g_verify_plan[GGML_CUDA_MAX_DEVICES];
 static std::mutex            g_verify_plan_mu;
@@ -44,11 +45,12 @@ static moe_verify_plan_buf_t * moe_verify_plan_ensure(int dev, bool capturing) {
     std::lock_guard<std::mutex> lk(g_verify_plan_mu);
     moe_verify_plan_buf_t & b = g_verify_plan[dev];
     if (!b.failed && b.d_expert == nullptr && !capturing) {
-        if (cudaMalloc((void **) &b.d_expert, 256 * sizeof(int32_t)) != cudaSuccess ||
-            cudaMalloc((void **) &b.d_offset, 256 * sizeof(int32_t)) != cudaSuccess ||
-            cudaMalloc((void **) &b.d_count,  256 * sizeof(int32_t)) != cudaSuccess ||
-            cudaMalloc((void **) &b.d_pairs,  256 * sizeof(int32_t)) != cudaSuccess ||
-            cudaMalloc((void **) &b.d_ngrp,   sizeof(int32_t))       != cudaSuccess) {
+        if (cudaMalloc((void **) &b.d_expert,      256 * sizeof(int32_t)) != cudaSuccess ||
+            cudaMalloc((void **) &b.d_gate_expert, 256 * sizeof(int32_t)) != cudaSuccess ||
+            cudaMalloc((void **) &b.d_offset,      256 * sizeof(int32_t)) != cudaSuccess ||
+            cudaMalloc((void **) &b.d_count,       256 * sizeof(int32_t)) != cudaSuccess ||
+            cudaMalloc((void **) &b.d_pairs,       256 * sizeof(int32_t)) != cudaSuccess ||
+            cudaMalloc((void **) &b.d_ngrp,        sizeof(int32_t))       != cudaSuccess) {
             (void) cudaGetLastError();
             b.failed = true;
         }
@@ -58,8 +60,10 @@ static moe_verify_plan_buf_t * moe_verify_plan_ensure(int dev, bool capturing) {
 
 static __global__ void moe_verify_dedup_plan_kernel(
         const int32_t * __restrict__ ids,
-        uint32_t nchannels_dst, uint32_t ncols_dst, uint32_t ids_stride,
+        const int32_t * __restrict__ gate_ids,
+        uint32_t nchannels_dst, uint32_t ncols_dst, uint32_t ids_stride, uint32_t gate_ids_stride,
         int32_t * __restrict__ grp_expert,
+        int32_t * __restrict__ grp_gate_expert,
         int32_t * __restrict__ grp_offset,
         int32_t * __restrict__ grp_count,
         int32_t * __restrict__ grp_pairs,
@@ -70,18 +74,20 @@ static __global__ void moe_verify_dedup_plan_kernel(
     int32_t ngrp = 0;
     const int32_t total = (int32_t) (nchannels_dst * ncols_dst);
     int32_t tmp_exp[256];
+    int32_t tmp_gate_exp[256];
     int32_t tmp_cnt[256];
     int32_t tmp_pair[256];
     for (int32_t tok = 0; tok < (int32_t) ncols_dst; tok++) {
         for (int32_t ch = 0; ch < (int32_t) nchannels_dst; ch++) {
             const int32_t eid = ids[ch + tok * ids_stride];
-            if (eid < 0) {
+            const int32_t geid = gate_ids != nullptr ? gate_ids[ch + tok * gate_ids_stride] : eid;
+            if (eid < 0 || (gate_ids != nullptr && geid < 0)) {
                 tmp_pair[tok * (int32_t) nchannels_dst + ch] = -1;
                 continue;
             }
             int32_t g = -1;
             for (int32_t k = 0; k < ngrp; k++) {
-                if (tmp_exp[k] == eid) {
+                if (tmp_exp[k] == eid && (gate_ids == nullptr || tmp_gate_exp[k] == geid)) {
                     g = k;
                     break;
                 }
@@ -89,6 +95,9 @@ static __global__ void moe_verify_dedup_plan_kernel(
             if (g < 0) {
                 g = ngrp++;
                 tmp_exp[g] = eid;
+                if (gate_ids != nullptr) {
+                    tmp_gate_exp[g] = geid;
+                }
                 tmp_cnt[g] = 0;
             }
             tmp_cnt[g]++;
@@ -98,6 +107,9 @@ static __global__ void moe_verify_dedup_plan_kernel(
     int32_t off = 0;
     for (int32_t g = 0; g < ngrp; g++) {
         grp_expert[g] = tmp_exp[g];
+        if (grp_gate_expert != nullptr) {
+            grp_gate_expert[g] = gate_ids != nullptr ? tmp_gate_exp[g] : tmp_exp[g];
+        }
         grp_offset[g] = off;
         grp_count[g]  = 0;
         off += tmp_cnt[g];
@@ -126,17 +138,18 @@ static __global__ void moe_verify_dedup_plan_kernel(
 // the writeback uses warp_reduce_sum's full-warp result (lane i writes row i).
 // For trellis types the weights are decoded once per (row, k-block) and dotted
 // against every token in the chunk instead of being re-decoded per token.
-template <ggml_type type, int c_rows_per_block, int M_TILE>
+template <ggml_type type, int c_rows_per_block, int M_TILE, bool has_gate = false>
 static __device__ __forceinline__ void moe_grouped_chunk(
-        const void * vx_use, const void * vy_ptr,
+        const void * vx_use, const void * vgate_use, const void * vy_ptr,
         const int32_t * grp_pairs, const int32_t off, const int32_t p0,
         const uint3 nchannels_y, const uint32_t stride_channel_y, const uint32_t stride_col_y,
-        float * dst_ptr, const int kbx_offset,
-        const uint32_t stride_row_x_use, const uint32_t stride_col_dst,
-        const uint32_t stride_channel_dst,
+        float * dst_ptr, const int kbx_offset, const int kbx_offset_gate,
+        const uint32_t stride_row_x_use, const uint32_t gate_row_x_st,
+        const uint32_t stride_col_dst, const uint32_t stride_channel_dst,
         const int blocks_per_row_x, const int rows_valid, const int n_groups,
         const int it_start, const int kqs, const int row0, const int nrows_x,
-        const float * x_scale, const uint32_t nchannels_dst) {
+        const float * x_scale, const uint32_t nchannels_dst,
+        const ggml_glu_op active_glu, const float glu_limit) {
     constexpr int qk = ggml_cuda_type_traits<type>::qk;
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
     constexpr vec_dot_q_cuda_t vec_dot_q_cuda = get_vec_dot_q_cuda(type, true);
@@ -148,6 +161,7 @@ static __device__ __forceinline__ void moe_grouped_chunk(
         ys[k] = ((const block_q8_1 *) vy_ptr) + channel_y * stride_channel_y + (uint32_t) (packed & 0xff) * stride_col_y;
     }
     float tmp[M_TILE][c_rows_per_block] = {};
+    float tmp_gate[M_TILE][c_rows_per_block] = {};
     for (int kb = it_start; kb < blocks_per_row_x; kb += n_groups) {
         const int kby = kb * (qk / QK8_1);
 #pragma unroll
@@ -173,12 +187,34 @@ static __device__ __forceinline__ void moe_grouped_chunk(
                     }
                     tmp[k][i] += d_w * (__low2float(b8->ds) * TQ_LUT_I8_SCALE) * (float) sumi;
                 }
+                if constexpr (has_gate) {
+                    const int gate_row_kbx = kbx_offset_gate + i * (int) gate_row_x_st + kb;
+                    tq_decode_lane_i8_s<type>(vgate_use, gate_row_kbx, l, w, d_w);
+#pragma unroll
+                    for (int k = 0; k < M_TILE; ++k) {
+                        const block_q8_1 * b8 = &ys[k][kby] + l/2;
+                        const int * q8 = (const int *) b8->qs + 4*(l & 1);
+                        int sumi = 0;
+#pragma unroll
+                        for (int s = 0; s < TQ_STEPS_LANE; ++s) {
+                            sumi = ggml_cuda_dp4a(w[s], q8[s], sumi);
+                        }
+                        tmp_gate[k][i] += d_w * (__low2float(b8->ds) * TQ_LUT_I8_SCALE) * (float) sumi;
+                    }
+                }
             } else
 #endif
             {
 #pragma unroll
                 for (int k = 0; k < M_TILE; ++k) {
                     tmp[k][i] += vec_dot_q_cuda(vx_use, &ys[k][kby], row_kbx, kqs);
+                }
+                if constexpr (has_gate) {
+                    const int gate_row_kbx = kbx_offset_gate + i * (int) gate_row_x_st + kb;
+#pragma unroll
+                    for (int k = 0; k < M_TILE; ++k) {
+                        tmp_gate[k][i] += vec_dot_q_cuda(vgate_use, &ys[k][kby], gate_row_kbx, kqs);
+                    }
                 }
             }
         }
@@ -188,31 +224,53 @@ static __device__ __forceinline__ void moe_grouped_chunk(
 #pragma unroll
         for (int i = 0; i < c_rows_per_block; ++i) {
             tmp[k][i] = warp_reduce_sum<warp_size>(tmp[k][i]);
-        }
-#pragma unroll
-        for (int i = 0; i < c_rows_per_block; ++i) {
-            if ((int) threadIdx.x == i && (c_rows_per_block == 1 || (uint32_t) (row0 + i) < (uint32_t) nrows_x)) {
-                // (channel, token) re-decoded here instead of being kept live
-                // across the accumulation loop (register pressure).
-                const int32_t packed = grp_pairs[off + p0 + k];
-                float out = tmp[k][i];
-                if (x_scale != nullptr) {
-                    // Down-fold routing weight, indexed exactly as the plain
-                    // kernel: x_scale[channel_dst + token_idx * nchannels_dst]
-                    // with (packed >> 8) = channel, (packed & 0xff) = token.
-                    out *= x_scale[(uint32_t) (packed >> 8) + (uint32_t) (packed & 0xff) * nchannels_dst];
-                }
-                dst_ptr[(uint32_t) (packed >> 8) * stride_channel_dst + (uint32_t) (packed & 0xff) * stride_col_dst + row0 + i] = out;
+            if constexpr (has_gate) {
+                tmp_gate[k][i] = warp_reduce_sum<warp_size>(tmp_gate[k][i]);
             }
         }
+        // Select into scalars via compile-time indices so tmp/tmp_gate stay in registers.
+        float out = 0.0f;
+        float gate_val = 0.0f;
+#pragma unroll
+        for (int i = 0; i < c_rows_per_block; ++i) {
+            if ((int) threadIdx.x == i) {
+                out = tmp[k][i];
+                if constexpr (has_gate) {
+                    gate_val = tmp_gate[k][i];
+                }
+            }
+        }
+        if ((int) threadIdx.x < c_rows_per_block && (c_rows_per_block == 1 || (uint32_t) (row0 + (int) threadIdx.x) < (uint32_t) nrows_x)) {
+            // (channel, token) re-decoded here instead of being kept live
+            // across the accumulation loop (register pressure).
+            const int32_t packed = grp_pairs[off + p0 + k];
+            if constexpr (has_gate) {
+                out = ggml_cuda_op_glu_single(active_glu, gate_val, out, glu_limit);
+            } else if (x_scale != nullptr) {
+                // Down-fold routing weight, indexed exactly as the plain
+                // kernel: x_scale[channel_dst + token_idx * nchannels_dst]
+                // with (packed >> 8) = channel, (packed & 0xff) = token.
+                out *= x_scale[(uint32_t) (packed >> 8) + (uint32_t) (packed & 0xff) * nchannels_dst];
+            }
+            dst_ptr[(uint32_t) (packed >> 8) * stride_channel_dst + (uint32_t) (packed & 0xff) * stride_col_dst + row0 + (int) threadIdx.x] = out;
+        }
+        if constexpr (!has_gate) {
+            GGML_UNUSED(gate_val);
+        }
+    }
+    if constexpr (!has_gate) {
+        GGML_UNUSED_VARS(vgate_use, kbx_offset_gate, gate_row_x_st, active_glu, glu_limit, tmp_gate);
+    } else {
+        GGML_UNUSED_VARS(x_scale, nchannels_dst);
     }
 }
 
-template <ggml_type type, int c_rows_per_block>
+template <ggml_type type, int c_rows_per_block, bool has_gate = false>
 __launch_bounds__(ggml_cuda_get_physical_warp_size(), 1)
 static __global__ void mul_mat_vec_q_moe_grouped(
-        const void * vx_ptr, const void * vy_ptr, float * dst_ptr,
+        const void * vx_ptr, const void * vgate_ptr, const void * vy_ptr, float * dst_ptr,
         const int32_t * __restrict__ grp_expert,
+        const int32_t * __restrict__ grp_gate_expert,
         const int32_t * __restrict__ grp_offset,
         const int32_t * __restrict__ grp_count,
         const int32_t * __restrict__ grp_pairs,
@@ -222,7 +280,10 @@ static __global__ void mul_mat_vec_q_moe_grouped(
         const uint32_t stride_channel_x, const uint32_t stride_channel_y, const uint32_t stride_channel_dst,
         const void * cold_base, const uint32_t n_res_cold,
         const uint32_t cold_channel_stride, const uint32_t cold_row_stride,
-        const float * x_scale, const uint32_t nchannels_dst) {
+        const void * cold_gate_base, const uint32_t cold_gate_n_res,
+        const uint32_t cold_gate_channel_stride, const uint32_t cold_gate_row_stride,
+        const float * x_scale, const uint32_t nchannels_dst,
+        const ggml_glu_op active_glu, const float glu_limit) {
     const int32_t g = (int32_t) blockIdx.y;
     if (g >= *d_ngrp) {
         return;
@@ -252,6 +313,20 @@ static __global__ void mul_mat_vec_q_moe_grouped(
     const uint32_t stride_row_x_use     = (cold && cold_row_stride != 0) ? cold_row_stride : stride_row_x;
     const int kbx_offset = (int) (channel_x * stride_channel_x_use + (uint32_t) row0 * stride_row_x_use);
 
+    const void * vgate_use = nullptr;
+    uint32_t gate_row_x_st = stride_row_x;
+    int kbx_offset_gate = 0;
+    if constexpr (has_gate) {
+        const int32_t raw_gate_id = grp_gate_expert != nullptr ? grp_gate_expert[g] : raw_id;
+        const uint32_t gate_channel_x_raw = (uint32_t) raw_gate_id;
+        const bool gate_cold = cold_gate_base != nullptr && gate_channel_x_raw >= cold_gate_n_res;
+        vgate_use = gate_cold ? cold_gate_base : vgate_ptr;
+        const uint32_t gate_channel_x    = gate_cold ? (gate_channel_x_raw - cold_gate_n_res) : gate_channel_x_raw;
+        const uint32_t gate_channel_x_st = gate_cold ? cold_gate_channel_stride : stride_channel_x;
+        gate_row_x_st = (gate_cold && cold_gate_row_stride != 0) ? cold_gate_row_stride : stride_row_x;
+        kbx_offset_gate = (int) (gate_channel_x * gate_channel_x_st + (uint32_t) row0 * gate_row_x_st);
+    }
+
     const int blocks_per_row_x = (int) ncols_x / qk;
     const int rows_left  = (int) nrows_x - row0;
     const int rows_valid = rows_left < c_rows_per_block ? rows_left : c_rows_per_block;
@@ -271,8 +346,8 @@ static __global__ void mul_mat_vec_q_moe_grouped(
             const int32_t p_end = (p0 + 2 < cnt) ? (p0 + 2) : cnt;
             const int32_t np = p_end - p0;
             switch (np) {
-                case 1: moe_grouped_chunk<type, c_rows_per_block, 1>(vx_use, vy_ptr, grp_pairs, off, p0, nchannels_y, stride_channel_y, stride_col_y, dst_ptr, kbx_offset, stride_row_x_use, stride_col_dst, stride_channel_dst, blocks_per_row_x, rows_valid, n_groups, threadIdx.x / (qi / vdr), kqs, row0, (int) nrows_x, x_scale, nchannels_dst); break;
-                default: moe_grouped_chunk<type, c_rows_per_block, 2>(vx_use, vy_ptr, grp_pairs, off, p0, nchannels_y, stride_channel_y, stride_col_y, dst_ptr, kbx_offset, stride_row_x_use, stride_col_dst, stride_channel_dst, blocks_per_row_x, rows_valid, n_groups, threadIdx.x / (qi / vdr), kqs, row0, (int) nrows_x, x_scale, nchannels_dst); break;
+                case 1: moe_grouped_chunk<type, c_rows_per_block, 1, has_gate>(vx_use, vgate_use, vy_ptr, grp_pairs, off, p0, nchannels_y, stride_channel_y, stride_col_y, dst_ptr, kbx_offset, kbx_offset_gate, stride_row_x_use, gate_row_x_st, stride_col_dst, stride_channel_dst, blocks_per_row_x, rows_valid, n_groups, threadIdx.x / (qi / vdr), kqs, row0, (int) nrows_x, x_scale, nchannels_dst, active_glu, glu_limit); break;
+                default: moe_grouped_chunk<type, c_rows_per_block, 2, has_gate>(vx_use, vgate_use, vy_ptr, grp_pairs, off, p0, nchannels_y, stride_channel_y, stride_col_y, dst_ptr, kbx_offset, kbx_offset_gate, stride_row_x_use, gate_row_x_st, stride_col_dst, stride_channel_dst, blocks_per_row_x, rows_valid, n_groups, threadIdx.x / (qi / vdr), kqs, row0, (int) nrows_x, x_scale, nchannels_dst, active_glu, glu_limit); break;
             }
         }
         return;
@@ -294,6 +369,7 @@ static __global__ void mul_mat_vec_q_moe_grouped(
                 ys[k] = ((const block_q8_1 *) vy_ptr) + channel_y * stride_channel_y + toks[k] * stride_col_y;
             }
             float tmp[4][c_rows_per_block] = {};
+            float tmp_gate[4][c_rows_per_block] = {};
             for (int it = threadIdx.x / (qi / vdr); it < n_items; it += n_groups) {
                 const int i   = it / blocks_per_row_x;
                 const int kbx = it % blocks_per_row_x;
@@ -302,20 +378,41 @@ static __global__ void mul_mat_vec_q_moe_grouped(
                 for (int32_t k = 0; k < np; k++) {
                     tmp[k][i] += vec_dot_q_cuda(vx_use, &ys[k][kby], row_kbx, kqs);
                 }
+                if constexpr (has_gate) {
+                    const int gate_row_kbx = kbx_offset_gate + i * (int) gate_row_x_st + kbx;
+                    for (int32_t k = 0; k < np; k++) {
+                        tmp_gate[k][i] += vec_dot_q_cuda(vgate_use, &ys[k][kby], gate_row_kbx, kqs);
+                    }
+                }
             }
             for (int32_t k = 0; k < np; k++) {
                 for (int i = 0; i < c_rows_per_block; ++i) {
                     tmp[k][i] = warp_reduce_sum<warp_size>(tmp[k][i]);
+                    if constexpr (has_gate) {
+                        tmp_gate[k][i] = warp_reduce_sum<warp_size>(tmp_gate[k][i]);
+                    }
                 }
                 if (threadIdx.x < (uint32_t) c_rows_per_block && (c_rows_per_block == 1 || (uint32_t) (row0 + threadIdx.x) < nrows_x)) {
                     float out = tmp[k][threadIdx.x];
-                    if (x_scale != nullptr) {
+                    if constexpr (has_gate) {
+                        out = ggml_cuda_op_glu_single(active_glu, tmp_gate[k][threadIdx.x], out, glu_limit);
+                    } else if (x_scale != nullptr) {
                         out *= x_scale[chs[k] + toks[k] * nchannels_dst];
                     }
                     dst_ptr[chs[k] * stride_channel_dst + toks[k] * stride_col_dst + row0 + threadIdx.x] = out;
                 }
             }
+            if constexpr (!has_gate) {
+                GGML_UNUSED(tmp_gate);
+            }
         }
+    }
+    if constexpr (!has_gate) {
+        GGML_UNUSED_VARS(vgate_ptr, grp_gate_expert, cold_gate_base, cold_gate_n_res,
+                         cold_gate_channel_stride, cold_gate_row_stride, active_glu, glu_limit,
+                         vgate_use, gate_row_x_st, kbx_offset_gate);
+    } else {
+        GGML_UNUSED_VARS(x_scale, nchannels_dst);
     }
 }
 
@@ -382,8 +479,8 @@ static __global__ void mul_mat_vec_q_moe_grouped_mw(
         const int32_t p_end = (p0 + 2 < cnt) ? (p0 + 2) : cnt;
         const int32_t np = p_end - p0;
         switch (np) {
-            case 1: moe_grouped_chunk<type, RPB_WARP, 1>(vx_use, vy_ptr, grp_pairs, off, p0, nchannels_y, stride_channel_y, stride_col_y, dst_ptr, kbx_offset, stride_row_x_use, stride_col_dst, stride_channel_dst, blocks_per_row_x, rows_valid, n_groups, threadIdx.x / (qi / vdr), kqs, row0, (int) nrows_x, x_scale, nchannels_dst); break;
-            default: moe_grouped_chunk<type, RPB_WARP, 2>(vx_use, vy_ptr, grp_pairs, off, p0, nchannels_y, stride_channel_y, stride_col_y, dst_ptr, kbx_offset, stride_row_x_use, stride_col_dst, stride_channel_dst, blocks_per_row_x, rows_valid, n_groups, threadIdx.x / (qi / vdr), kqs, row0, (int) nrows_x, x_scale, nchannels_dst); break;
+            case 1: moe_grouped_chunk<type, RPB_WARP, 1, false>(vx_use, nullptr, vy_ptr, grp_pairs, off, p0, nchannels_y, stride_channel_y, stride_col_y, dst_ptr, kbx_offset, 0, stride_row_x_use, 0, stride_col_dst, stride_channel_dst, blocks_per_row_x, rows_valid, n_groups, threadIdx.x / (qi / vdr), kqs, row0, (int) nrows_x, x_scale, nchannels_dst, GGML_GLU_OP_SWIGLU, 0.0f); break;
+            default: moe_grouped_chunk<type, RPB_WARP, 2, false>(vx_use, nullptr, vy_ptr, grp_pairs, off, p0, nchannels_y, stride_channel_y, stride_col_y, dst_ptr, kbx_offset, 0, stride_row_x_use, 0, stride_col_dst, stride_channel_dst, blocks_per_row_x, rows_valid, n_groups, threadIdx.x / (qi / vdr), kqs, row0, (int) nrows_x, x_scale, nchannels_dst, GGML_GLU_OP_SWIGLU, 0.0f); break;
         }
     }
 }
@@ -971,9 +1068,18 @@ void mul_mat_vec_q_moe_launch(
         const char * e = getenv("GGML_CUDA_MOE_VERIFY_GROUPED_SCALE");
         return e == nullptr || atoi(e) != 0;
     }();
-    const bool grouped_fusion_ok = fusion.gate == nullptr && fusion.x_bias == nullptr && fusion.gate_bias == nullptr &&
-                                   fusion.gate_scale == nullptr && fusion.red_dst == nullptr && fusion.shared_up == nullptr &&
-                                   (fusion.x_scale == nullptr || (fusion.x_scale_channel_dst && verify_grouped_scale_on));
+    // Fused gate+up+GLU on the grouped verify path; kill switch restores the plain kernel.
+    static const bool verify_grouped_gate_on = [] {
+        const char * e = getenv("GGML_CUDA_MOE_VERIFY_GROUPED_GATE");
+        return e == nullptr || atoi(e) != 0;
+    }();
+    const bool grouped_has_gate = fusion.gate != nullptr;
+    const bool grouped_fusion_ok =
+        fusion.x_bias == nullptr && fusion.gate_bias == nullptr &&
+        fusion.gate_scale == nullptr && fusion.red_dst == nullptr && fusion.shared_up == nullptr &&
+        fusion.glu_q8 == nullptr && fusion.shared_glu_q8 == nullptr &&
+        (!grouped_has_gate || (verify_grouped_gate_on && fusion.x_scale == nullptr)) &&
+        (fusion.x_scale == nullptr || (fusion.x_scale_channel_dst && verify_grouped_scale_on && !grouped_has_gate));
     const bool grouped_wanted = verify_grouped_on && grouped_fusion_ok && ncols_dst > 1 && ncols_dst <= 8 &&
                                 nchannels_dst * ncols_dst <= 256 && dev >= 0 && dev < GGML_CUDA_MAX_DEVICES;
     if (grouped_wanted) {
@@ -993,9 +1099,12 @@ void mul_mat_vec_q_moe_launch(
                     g_prof_plan_ok = false;
                 }
             }
+            const int32_t * plan_gate_ids = grouped_has_gate ? fusion.gate_ids : nullptr;
+            int32_t * plan_gate_out = (grouped_has_gate && fusion.gate_ids != nullptr) ? pb->d_gate_expert : nullptr;
             moe_verify_dedup_plan_kernel<<<1, 32, 0, stream>>>(
-                ids, (uint32_t) nchannels_dst, ncols_dst, ids_stride,
-                pb->d_expert, pb->d_offset, pb->d_count, pb->d_pairs, pb->d_ngrp);
+                ids, plan_gate_ids, (uint32_t) nchannels_dst, ncols_dst, ids_stride,
+                plan_gate_ids != nullptr ? fusion.gate_ids_stride : 0u,
+                pb->d_expert, plan_gate_out, pb->d_offset, pb->d_count, pb->d_pairs, pb->d_ngrp);
             if (prof_plan && g_prof_plan_ok) {
                 if (ggml_prof_ev_record(g_prof_plan_ev1[prof_slot], stream)) {
                     g_prof_plan_head++;
@@ -1008,7 +1117,7 @@ void mul_mat_vec_q_moe_launch(
             // Step 2: short-K trellis ops (down) go to the multi-warp kernel:
             // one shared-LUT load per W_WARPS row slices instead of per block.
             static const bool mw_grouped_on = [] { const char * e = getenv("GGML_CUDA_MOE_VERIFY_GROUPED_MW"); return e == nullptr || atoi(e) != 0; }();
-            if (mw_grouped_on && ggml_cuda_type_is_tq(type)) {
+            if (mw_grouped_on && !grouped_has_gate && ggml_cuda_type_is_tq(type)) {
                 const int bpr_mw = (int) (ncols_x / (uint32_t) ggml_cuda_type_traits<type>::qk);
                 if (bpr_mw > 0 && bpr_mw < 8) {
                     constexpr int rpb_mw = 8 * 2;
@@ -1039,13 +1148,28 @@ void mul_mat_vec_q_moe_launch(
                 g_nums.x++;   // the kernel returns for row0 >= nrows_x
             }
             const ggml_cuda_kernel_launch_params g_params(g_nums, g_dims, 0, stream);
-            ggml_cuda_kernel_launch(mul_mat_vec_q_moe_grouped<type, rpb_grp>, g_params,
-                vx, vy, dst, pb->d_expert, pb->d_offset, pb->d_count, pb->d_pairs, pb->d_ngrp,
-                ncols_x, nchannels_y, nrows_x,
-                stride_row_x, stride_col_y, stride_col_dst,
-                stride_channel_x, stride_channel_y, stride_channel_dst,
-                cold_base, (uint32_t) n_res_cold, cold_channel_stride, cold_row_stride,
-                fusion.x_scale_channel_dst ? (const float *) fusion.x_scale : nullptr, (uint32_t) nchannels_dst);
+            if (grouped_has_gate) {
+                ggml_cuda_kernel_launch(mul_mat_vec_q_moe_grouped<type, rpb_grp, true>, g_params,
+                    vx, fusion.gate, vy, dst,
+                    pb->d_expert, plan_gate_out, pb->d_offset, pb->d_count, pb->d_pairs, pb->d_ngrp,
+                    ncols_x, nchannels_y, nrows_x,
+                    stride_row_x, stride_col_y, stride_col_dst,
+                    stride_channel_x, stride_channel_y, stride_channel_dst,
+                    cold_base, (uint32_t) n_res_cold, cold_channel_stride, cold_row_stride,
+                    cold_gate_base, (uint32_t) cold_gate_n_res, cold_gate_channel_stride, cold_gate_row_stride,
+                    nullptr, (uint32_t) nchannels_dst, fusion.glu_op, fusion.glu_limit);
+            } else {
+                ggml_cuda_kernel_launch(mul_mat_vec_q_moe_grouped<type, rpb_grp, false>, g_params,
+                    vx, nullptr, vy, dst,
+                    pb->d_expert, nullptr, pb->d_offset, pb->d_count, pb->d_pairs, pb->d_ngrp,
+                    ncols_x, nchannels_y, nrows_x,
+                    stride_row_x, stride_col_y, stride_col_dst,
+                    stride_channel_x, stride_channel_y, stride_channel_dst,
+                    cold_base, (uint32_t) n_res_cold, cold_channel_stride, cold_row_stride,
+                    nullptr, 0u, 0u, 0u,
+                    fusion.x_scale_channel_dst ? (const float *) fusion.x_scale : nullptr, (uint32_t) nchannels_dst,
+                    GGML_GLU_OP_SWIGLU, 0.0f);
+            }
             return;
         }
         // Plan buffers unavailable (capture in progress or alloc failure): fall through to
