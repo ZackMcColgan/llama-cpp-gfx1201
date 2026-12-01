@@ -3591,34 +3591,69 @@ ggml_tensor * llama_model_qwen4exp::graph::build_ple(
             ggml_reshape_3d(ctx0, normalized, hc_dim, n_seq_tokens, n_seqs),
             hist, hc_dim, il);
 
+    static const bool no_ple_layout_copy = [] {
+        const char * e = getenv("GGML_MOE_NO_PLE_LAYOUT_COPY");
+        return e != nullptr && e[0] != '\0' && atoi(e) != 0;
+    }();
+
     ggml_tensor * conv_out = nullptr;
-    for (int64_t k = 0; k < kern; ++k) {
-        // tap k reads (kern-1-k)*dilation positions back
-        const int64_t start = hist - (kern - 1 - k) * dil;
+    if (no_ple_layout_copy) {
+        // Transpose and cast the [kern, hc_dim] weight once into contiguous F32 [hc_dim, kern],
+        // and transpose padded once into [hc_dim, hist + n_seq_tokens, n_seqs] so each tap is a
+        // contiguous view (for n_seqs == 1) with no per-tap (view)(cont)(copy) chain.
+        ggml_tensor * w_t = ggml_transpose(ctx0, model.layers[il].ple_conv1d);
+        ggml_tensor * w_t_f32 = (w_t->type != GGML_TYPE_F32)
+                ? ggml_cast(ctx0, w_t, GGML_TYPE_F32)
+                : ggml_cont(ctx0, w_t);
+        ggml_tensor * padded_t = ggml_cont(ctx0, ggml_transpose(ctx0, padded));
 
-        ggml_tensor * shifted = ggml_cont(ctx0,
-                ggml_transpose(ctx0,
-                        ggml_view_3d(ctx0, padded, n_seq_tokens, hc_dim, n_seqs,
-                                padded->nb[1], padded->nb[2],
-                                ggml_row_size(padded->type, start))));
+        for (int64_t k = 0; k < kern; ++k) {
+            const int64_t start = hist - (kern - 1 - k) * dil;
 
-        // column k of the [kern, hc_dim] kernel is one weight per channel
-        ggml_tensor * wk = ggml_cont(ctx0,
-                ggml_view_2d(ctx0, model.layers[il].ple_conv1d, 1, hc_dim,
-                        model.layers[il].ple_conv1d->nb[1],
-                        k * model.layers[il].ple_conv1d->nb[0]));
-        // this kernel keeps the file type, so cast it before it multiplies an f32 activation
-        wk = ggml_reshape_1d(ctx0, wk, hc_dim);
-        if (wk->type != GGML_TYPE_F32) {
-            wk = ggml_cast(ctx0, wk, GGML_TYPE_F32);
+            ggml_tensor * shifted = ggml_view_3d(ctx0, padded_t, hc_dim, n_seq_tokens, n_seqs,
+                    padded_t->nb[1], padded_t->nb[2], start * padded_t->nb[1]);
+            if (n_seqs > 1) {
+                shifted = ggml_cont(ctx0, shifted);
+            }
+
+            ggml_tensor * wk = ggml_view_1d(ctx0, w_t_f32, hc_dim, k * w_t_f32->nb[1]);
+
+            ggml_tensor * term = ggml_mul(ctx0, shifted, wk);
+            conv_out = conv_out ? ggml_add(ctx0, conv_out, term) : term;
         }
 
-        ggml_tensor * term = ggml_mul(ctx0, shifted, wk);
-        conv_out = conv_out ? ggml_add(ctx0, conv_out, term) : term;
-    }
+        conv_out = ggml_silu(ctx0, conv_out);
+        conv_out = ggml_reshape_3d(ctx0, ggml_is_contiguous(conv_out) ? conv_out : ggml_cont(ctx0, conv_out),
+                n_embd, hc, n_tokens);
+    } else {
+        for (int64_t k = 0; k < kern; ++k) {
+            // tap k reads (kern-1-k)*dilation positions back
+            const int64_t start = hist - (kern - 1 - k) * dil;
 
-    conv_out = ggml_silu(ctx0, conv_out);
-    conv_out = ggml_reshape_3d(ctx0, ggml_cont(ctx0, conv_out), n_embd, hc, n_tokens);
+            ggml_tensor * shifted = ggml_cont(ctx0,
+                    ggml_transpose(ctx0,
+                            ggml_view_3d(ctx0, padded, n_seq_tokens, hc_dim, n_seqs,
+                                    padded->nb[1], padded->nb[2],
+                                    ggml_row_size(padded->type, start))));
+
+            // column k of the [kern, hc_dim] kernel is one weight per channel
+            ggml_tensor * wk = ggml_cont(ctx0,
+                    ggml_view_2d(ctx0, model.layers[il].ple_conv1d, 1, hc_dim,
+                            model.layers[il].ple_conv1d->nb[1],
+                            k * model.layers[il].ple_conv1d->nb[0]));
+            // this kernel keeps the file type, so cast it before it multiplies an f32 activation
+            wk = ggml_reshape_1d(ctx0, wk, hc_dim);
+            if (wk->type != GGML_TYPE_F32) {
+                wk = ggml_cast(ctx0, wk, GGML_TYPE_F32);
+            }
+
+            ggml_tensor * term = ggml_mul(ctx0, shifted, wk);
+            conv_out = conv_out ? ggml_add(ctx0, conv_out, term) : term;
+        }
+
+        conv_out = ggml_silu(ctx0, conv_out);
+        conv_out = ggml_reshape_3d(ctx0, ggml_cont(ctx0, conv_out), n_embd, hc, n_tokens);
+    }
     cb(conv_out, "ple_conv_out", il);
 
     return ggml_add(ctx0, hidden, ggml_add(ctx0, gated, conv_out));
