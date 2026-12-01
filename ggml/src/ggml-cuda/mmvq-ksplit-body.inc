@@ -28,26 +28,30 @@
     // product. For every other
     // instantiation the loop body runs once.
     constexpr bool row_loop = mmvq_decode_grid_loop_type(type) && ncols_dst == 1 && rows_per_cuda_block <= 2 && nwarps == 1;
+    const uint32_t stride_col_dst_ptr = stride_col_dst;
     for (int row0_g = rows_per_cuda_block*blockIdx.x; ; row0_g += rows_per_cuda_block*gridDim.x) {
     if (nrows_loop != 0 && uint32_t(row0_g) >= nrows_loop) {
         break;   // a padding block (ggml_cuda_grid_stall_pad) or a row loop past the end
     }
     dst = dst_ptr;
+    stride_col_dst = stride_col_dst_ptr;
     int row0 = row0_g;
     [[maybe_unused]] int gdn_seg = 0;   // the row concat segment of this block (GDN epilogue)
     if constexpr (row_cat) {
         vx = vx_ptr;
         // row concat: the rows of the appended weights (segment boundaries are multiples of rows_per_cuda_block)
         if (fusion.cat_dst[1] != nullptr && uint32_t(row0) >= fusion.cat_row[1]) {
-            vx    = fusion.cat_x[1];
-            dst   = fusion.cat_dst[1];
-            row0 -= fusion.cat_row[1];
-            gdn_seg = 2;
+            vx             = fusion.cat_x[1];
+            dst            = fusion.cat_dst[1];
+            row0          -= fusion.cat_row[1];
+            stride_col_dst = fusion.cat_stride_col_dst[1];
+            gdn_seg        = 2;
         } else if (fusion.cat_dst[0] != nullptr && uint32_t(row0) >= fusion.cat_row[0]) {
-            vx    = fusion.cat_x[0];
-            dst   = fusion.cat_dst[0];
-            row0 -= fusion.cat_row[0];
-            gdn_seg = 1;
+            vx             = fusion.cat_x[0];
+            dst            = fusion.cat_dst[0];
+            row0          -= fusion.cat_row[0];
+            stride_col_dst = fusion.cat_stride_col_dst[0];
+            gdn_seg        = 1;
         }
     }
     const     int blocks_per_row_x = ncols_x / qk;

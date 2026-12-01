@@ -3141,10 +3141,11 @@ struct ggml_cuda_mm_fusion_args_device {
     // mmvq row concat GDN epilogue (ggml_cuda_mm_fusion_args_host::gdn_*): reads gb_dt / gb_a; -1: no such segment
     int gdn_gate_seg = -1;
     int gdn_beta_seg = -1;
-    // dense row concat (ksplit, 1 token): rows >= cat_row[k] read cat_x[k] and write cat_dst[k], at row - cat_row[k]
+    // dense row concat (ksplit): rows >= cat_row[k] read cat_x[k] and write cat_dst[k], at row - cat_row[k]
     const void * cat_x[2] = { nullptr, nullptr };
     float * cat_dst[2] = { nullptr, nullptr };
     uint32_t cat_row[2] = { 0, 0 };
+    uint32_t cat_stride_col_dst[2] = { 0, 0 };
     // mixed-type row concat (RDNA4, ggml_cuda_mmvq_cat2_ok): cat_x[cat2_k] has type cat2_type and row stride cat2_stride_row
     // (blocks); its row blocks run that type's kernel body (-1: every segment has the launch's type)
     int       cat2_k          = -1;

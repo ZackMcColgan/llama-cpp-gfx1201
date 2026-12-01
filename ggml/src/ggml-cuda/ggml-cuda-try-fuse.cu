@@ -3118,6 +3118,9 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
     if (const int n_gdn_epi = ggml_cuda_gdn_epi_verify_try_fuse(*cuda_ctx, cgraph, i)) {
         return n_gdn_epi;
     }
+    if (const int n_verify_row_concat = ggml_cuda_mul_mat_verify_row_concat_try_fuse(*cuda_ctx, cgraph, i)) {
+        return n_verify_row_concat;
+    }
     if (const int n_dual_output = ggml_cuda_mul_mat_dual_output_try_fuse(*cuda_ctx, cgraph, i)) {
         return n_dual_output;
     }

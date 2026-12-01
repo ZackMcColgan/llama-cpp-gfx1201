@@ -1254,6 +1254,12 @@ static bool ggml_cuda_mmvq_cat2_ok(ggml_type type, ggml_type type_b, int cc) {
            (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_IQ4_XS);
 }
 
+static constexpr __host__ __device__ bool mmvq_verify_row_cat_type(ggml_type type) {
+    return type == GGML_TYPE_Q4_0 || type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K ||
+           type == GGML_TYPE_Q6_K || type == GGML_TYPE_Q8_0 ||
+           type == GGML_TYPE_IQ4_NL || type == GGML_TYPE_IQ4_XS;
+}
+
 template<ggml_type type, int c_ncols_dst, bool small_k = false, bool halve_iters = false, int rows_per_block = 0, bool long_k = false, bool small_m = false>
 static void mul_mat_vec_q_switch_fusion_ksplit(
         const void * vx, const void * vy, const int32_t * ids, const ggml_cuda_mm_fusion_args_device fusion, float * dst,
@@ -1306,6 +1312,17 @@ static void mul_mat_vec_q_switch_fusion_ksplit(
         if (has_fusion) {
             const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(block_nums, block_dims, nbytes_shared, stream);
             ggml_cuda_kernel_launch(mul_mat_vec_q_ksplit<type, c_ncols_dst, true, small_k, halve_iters, rows_per_block, long_k, small_m>, launch_params,
+                 vx, vy, ids, fusion, dst, ncols_x, nchannels_y, stride_row_x, stride_col_y, stride_col_dst,
+                 channel_ratio, stride_channel_x, stride_channel_y, stride_channel_dst,
+                 sample_ratio, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, nrows_loop);
+            return;
+        }
+    } else if constexpr (c_ncols_dst >= 2 && c_ncols_dst <= MMVQ_MAX_BATCH_SIZE &&
+                         mmvq_verify_row_cat_type(type) && !small_k && !halve_iters) {
+        if (fusion.cat_dst[0] != nullptr) {
+            GGML_ASSERT(!has_fusion && fusion.cat2_k < 0);
+            const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(block_nums, block_dims, nbytes_shared, stream);
+            ggml_cuda_kernel_launch(mul_mat_vec_q_ksplit<type, c_ncols_dst, false, false, false, rows_per_block, long_k, small_m, true>, launch_params,
                  vx, vy, ids, fusion, dst, ncols_x, nchannels_y, stride_row_x, stride_col_y, stride_col_dst,
                  channel_ratio, stride_channel_x, stride_channel_y, stride_channel_dst,
                  sample_ratio, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, nrows_loop);
@@ -2054,9 +2071,10 @@ void ggml_cuda_mul_mat_vec_q(
             }
             GGML_ASSERT(!ids && x->ne[0] == ne00 && (x->type != src0->type || x->nb[1] == nb01) && ggml_is_matrix(x));
             GGML_ASSERT(fusion->cat_dst[k]->type == GGML_TYPE_F32 && fusion->cat_dst[k]->ne[0] == x->ne[1]);
-            fusion_local.cat_x[k]   = x->data;
-            fusion_local.cat_dst[k] = (float *) fusion->cat_dst[k]->data;
-            fusion_local.cat_row[k] = nrows_launch;
+            fusion_local.cat_x[k]              = x->data;
+            fusion_local.cat_dst[k]            = (float *) fusion->cat_dst[k]->data;
+            fusion_local.cat_row[k]            = nrows_launch;
+            fusion_local.cat_stride_col_dst[k] = (uint32_t) (fusion->cat_dst[k]->nb[1] / sizeof(float));
             nrows_launch += x->ne[1];
         }
         if (fusion->gdn_gate_seg >= 0) {
@@ -3568,6 +3586,122 @@ int ggml_cuda_gdn_epi_verify_try_fuse(ggml_backend_cuda_context & ctx, const ggm
     mmvq_gdn_epi_log("verify", mm[gm.ia], (int) node->ne[1]);
     ggml_cuda_mul_mat_vec_q(ctx, mm[gm.ia]->src[0], mm[gm.ia]->src[1], nullptr, &gate_c, &fusion_data);
     return gdn_end - i;
+}
+
+// Verify-band row concat (2..MMVQ_MAX_BATCH_SIZE tokens): batch 2 or 3 same-activation MUL_MAT ops
+// (e.g. hc_down + hc_inject, attn_qkv + attn_gate, attn_q + attn_k + attn_v, ple_key + ple_value)
+// into a single mul_mat_vec_q_ksplit launch. Opt-in: GGML_MOE_BATCH_TINY_MULMAT=1 (default off).
+int ggml_cuda_mul_mat_verify_row_concat_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i) {
+    static const bool on = [] {
+        const char * e = getenv("GGML_MOE_BATCH_TINY_MULMAT");
+        return e != nullptr && e[0] != '\0' && atoi(e) != 0;
+    }();
+    if (!on) {
+        return 0;
+    }
+    ggml_tensor * node = cgraph->nodes[i];
+    if (node->op != GGML_OP_MUL_MAT || node->ne[1] < 2 || node->ne[1] > MMVQ_MAX_BATCH_SIZE ||
+            !mmvq_verify_row_cat_type(node->src[0]->type)) {
+        return 0;
+    }
+    const int cc = ggml_cuda_info().devices[ctx.device].cc;
+    const mmvq_parameter_table_id table_id = get_device_table_id(cc);
+    if (table_id != MMVQ_PARAMETERS_RDNA4 && table_id != MMVQ_PARAMETERS_RDNA3_0) {
+        return 0;
+    }
+    const auto ok = [&](const ggml_tensor * t) {
+        return t->op == GGML_OP_MUL_MAT && (t->flags & GGML_TENSOR_FLAG_COMPUTE) && t->src[1] == node->src[1] &&
+               t->src[2] == nullptr && t->src[0]->type == node->src[0]->type &&
+               t->src[0]->ne[0] == node->src[0]->ne[0] && t->src[0]->nb[1] == node->src[0]->nb[1] &&
+               ggml_is_matrix(t->src[0]) && t->src[0]->buffer != nullptr &&
+               ggml_backend_buffer_get_usage(t->src[0]->buffer) != GGML_BACKEND_BUFFER_USAGE_COMPUTE &&
+               t->ne[1] == node->ne[1] && t->ne[2] == 1 && t->ne[3] == 1 && ggml_is_contiguous(t) &&
+               ggml_cuda_should_fuse_mul_mat_vec_q(t, true);
+    };
+    if (!ok(node)) {
+        return 0;
+    }
+    ggml_tensor * mm[3] = { node, nullptr, nullptr };
+    int n_mm = 1;
+    int last = i;
+    for (int j = i + 1; j < std::min(cgraph->n_nodes, i + 8) && n_mm < 3; ++j) {
+        ggml_tensor * t = cgraph->nodes[j];
+        if (ggml_cuda_is_view_or_noop(t)) {
+            continue;
+        }
+        if (!ok(t)) {
+            break;
+        }
+        bool dup = false;
+        for (int k = 0; k < n_mm; ++k) {
+            if (mm[k]->src[0] == t->src[0]) {
+                dup = true;
+                break;
+            }
+        }
+        if (dup) {
+            break;
+        }
+        mm[n_mm++] = t;
+        last = j;
+    }
+    if (n_mm < 2) {
+        return 0;
+    }
+    int main_k = 0;
+    int64_t total = 0;
+    for (int k = 0; k < n_mm; ++k) {
+        total += mm[k]->ne[0];
+        if (mm[k]->ne[0] > mm[main_k]->ne[0]) {
+            main_k = k;
+        }
+    }
+    const ggml_type type      = node->src[0]->type;
+    const int       ncols_dst = (int) node->ne[1];
+    const bool      long_k    = node->src[0]->ne[0] >= 4096;
+    const bool      small_m   = table_id == MMVQ_PARAMETERS_RDNA3_0 && mmvq_rdna3_0_small_m_weight(type, total);
+    if (table_id == MMVQ_PARAMETERS_RDNA3_0) {
+        for (int k = 0; k < n_mm; ++k) {
+            if (mmvq_rdna3_0_small_m_weight(type, mm[k]->ne[0]) != small_m) {
+                return 0;
+            }
+        }
+    }
+    const int nwarps = calc_nwarps_weight(type, ncols_dst, table_id, long_k, small_m);
+    const int rpb    = calc_rows_per_block_weight(type, ncols_dst, table_id, false, nwarps);
+    if (rpb > 1) {
+        for (int k = 0; k < n_mm; ++k) {
+            if (mm[k]->ne[0] % rpb != 0) {
+                return 0;
+            }
+        }
+    }
+    const auto overlap = [](const ggml_tensor * a, const ggml_tensor * b) {
+        const uintptr_t a0 = (uintptr_t) a->data, a1 = a0 + ggml_nbytes(a);
+        const uintptr_t b0 = (uintptr_t) b->data, b1 = b0 + ggml_nbytes(b);
+        return a0 < b1 && b0 < a1;
+    };
+    const ggml_tensor * act = node->src[1];
+    for (int a = 0; a < n_mm; ++a) {
+        if (act->type == GGML_TYPE_Q8_1 && overlap(mm[a], act)) {
+            return 0;
+        }
+        for (int b = a + 1; b < n_mm; ++b) {
+            if (overlap(mm[a], mm[b])) {
+                return 0;
+            }
+        }
+    }
+    ggml_cuda_mm_fusion_args_host fusion_data{};
+    for (int k = 0, c = 0; k < n_mm; ++k) {
+        if (k != main_k) {
+            fusion_data.cat_x[c]   = mm[k]->src[0];
+            fusion_data.cat_dst[c] = mm[k];
+            ++c;
+        }
+    }
+    ggml_cuda_mul_mat_vec_q(ctx, mm[main_k]->src[0], mm[main_k]->src[1], nullptr, mm[main_k], &fusion_data);
+    return last - i;
 }
 
 // MoE down fold: ffn_moe_weighted = moe_down * topk_weights.  Fold the MUL into the matmul epilogue
