@@ -1,0 +1,12 @@
+
+
+<think>
+The user wants me to read through this large document and summarize its main technical themes in three sentences. The document is highly repetitive - it alternates between two types of content:
+
+1. Technical explanations about mixture-of-experts (MoE) language models, speculative decoding, GPU memory hierarchy, and KV cache quantization
+2. TypeScript code review tasks about a function that reads thread records, filters deleted ones, sorts by updatedAt descending, and returns first fifty
+
+The document has 161 sections that alternate between these two themes. Let me summarize the main technical themes in three sentences.
+</think>
+
+The document's
