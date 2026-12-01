@@ -220,3 +220,43 @@ record, so the historical attribution is inference; the mechanism (colds ->
 splits -> serialized host path, ~0.97 ms per split) is measured directly, now,
 on the same tree the matrix ran on. The same-tree matrix above is the source of
 truth going forward.
+
+
+---
+
+## ERRATA — appended 2026-12-01 (PIVOT-2 corrected re-measurement)
+
+The Mode 2 headline figures printed in this record were produced by the pre-fix
+instrument and are **retracted**. The audit of that instrument returned
+DO NOT TRUST; every claim was confirmed first-hand, the instrument was fixed
+(commits beae840d + d68f5e8a: eager-split bracketing with chunks_graph /
+chunks_eager, disjoint host timers for ids-sync and cache update_host, the
+chunk_n==0 fallback repair, Mode 1 staging removed from facet_sum, OTHER_GPU
+broken out in the JSONL), the fix was externally audited (CLEAR WITH
+CORRECTIONS; the one material correction is in d68f5e8a), and the smokes were
+re-run clean. Corrected tables: `corrected/corrected-tables.md` in this folder,
+from `corrected/prof-p2-*.jsonl`. Retracted → corrected:
+
+| printed in this record | corrected |
+|---|---|
+| gpu_graph_active 34.1 ms (131K verify-4) | **82.19 ms** (all 146.1 executions timed: 49.4 graph + 96.7 eager) |
+| gpu_starved 223.1 ms | **183.32 ms** (span 265.52 − active 82.19) |
+| host_sched_ms 255.7 read as pure host work | disjoint buckets: sched **80.21** + ids_sync **19.18** + cache update_host **176.40** (fill 68.24 / map 107.61) |
+| ~0.97 ms per split | per-compute scheduler overhead: **0.549 ms** (verify-4, ÷146.1) / **0.356 ms** (width-1, ÷193) |
+| span residuals as printed (−0.38% w1 / +0.7% v4) and the "+25% w=2 = inter-cycle work" explanation | **−0.36%** (width-1) / **−0.30%** (verify-4) on the fixed fallback; the explanation stays refuted (it was the chunk_n==0 fallback rows) |
+| ~85 ms/token at mean accepted length 3.47 | **77.36 ms/token** (268.43 / 3.47; the raw division is 77.20) |
+| Mode 1 width-1 FACET_EXPERT_STAGING 17.0 ms as a summed facet | **withdrawn as a facet** — staging is an overlapped side-stream metric, excluded from facet_sum (131K verify-4 measures 0.01 ms) |
+
+What survives of this record unchanged: the Mode 1 verify-4 facet table
+(residual +2.02% on the fixed instrument), the cache-traffic figures, the
+PROFILE=0 zero-cost property, and the no-custom-FA-kernel ruling (attention
+6.39 ms on the fixed instrument, still under the 9 ms trigger).
+
+Certification of the corrected tables is the audit's caveat-3 standard —
+chunks_graph + chunks_eager == computes (578/578 warm rows), the Mode 1
+residual (+2.02%), and the span residuals (−0.30% / −0.36%) — per the
+operator's ruling; the Mode 2 serial residual_ms (−26.7% / −28.4%) is the
+documented host/GPU overlap term of the pipelined split schedule, not a
+conservation check. Corrected verify-4 GPU floor: 82.19 ms/cycle against the
+~87 ms/cycle ceiling for beating 39.82 tok/s at mean accepted length 3.47 —
+under the ceiling; the remaining fight is the host feed, not GPU math.
