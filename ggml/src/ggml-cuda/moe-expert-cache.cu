@@ -127,6 +127,36 @@ struct remap_staging_t {
     std::vector<int32_t> pageable;                // fallback storage; its size IS the capacity there
     int64_t              len         = 0;         // logical size, mirroring std::vector::size()
 
+    remap_staging_t() = default;
+    remap_staging_t(const remap_staging_t &) = delete;
+    remap_staging_t & operator=(const remap_staging_t &) = delete;
+
+    // Move-only ownership: the pinned allocation has exactly one owner, so a copied staging
+    // can never double-release it.  The destructor stays default on purpose: static teardown
+    // at process exit must never call cudaFreeHost after the HIP runtime is gone.
+    remap_staging_t(remap_staging_t && o) noexcept
+        : pinned(o.pinned), pinned_cap(o.pinned_cap), pin_refused(o.pin_refused),
+          pageable(std::move(o.pageable)), len(o.len) {
+        o.pinned     = nullptr;
+        o.pinned_cap = 0;
+        o.len        = 0;
+    }
+
+    remap_staging_t & operator=(remap_staging_t && o) noexcept {
+        if (this != &o) {
+            release();
+            pinned      = o.pinned;
+            pinned_cap  = o.pinned_cap;
+            pin_refused = o.pin_refused;
+            pageable    = std::move(o.pageable);
+            len         = o.len;
+            o.pinned     = nullptr;
+            o.pinned_cap = 0;
+            o.len        = 0;
+        }
+        return *this;
+    }
+
     int64_t capacity() const { return pinned != nullptr ? pinned_cap : (int64_t) pageable.size(); }
     size_t  size() const { return (size_t) len; }
     int32_t * data() { return pinned != nullptr ? pinned : pageable.data(); }
@@ -8609,6 +8639,7 @@ static void stand_down_table_locked(table_t & t, int idx) {
         if (old_remap != nullptr) {
             (void) cudaFree(old_remap);
         }
+        t.remap_host.release();
         (void) cudaGetLastError();   // fail soft: a bad free must not abort a run
     }
     for (auto it = g_alias_to_id.begin(); it != g_alias_to_id.end(); ) {
@@ -13171,6 +13202,7 @@ bool moe_cache_update_host(const ggml_tensor * weight, const ggml_tensor * weigh
             // Slab-backed arenas go back to the slab's free list; `cudaFree` can unmap the slab.
             if (old_arena != nullptr) { free_arena_backing(old_device, old_arena, old_reserved, old_slots, t); }
             if (old_remap != nullptr) { (void) cudaFree(old_remap); }
+            t.remap_host.release();
             if (t.prs_dev != nullptr) { (void) cudaFree(t.prs_dev); t.prs_dev = nullptr; }
             t.prs_n = 0; t.prs_gen = 0; t.prs_arena = nullptr; t.prs_slots = 0;
             (void) cudaGetLastError();   // fail soft: a bad free must not abort a run
