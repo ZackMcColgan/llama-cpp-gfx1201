@@ -482,7 +482,11 @@ struct common_params_speculative {
             return 0u;
         }
 
-        const int32_t n = n_rs_seq_max >= 0 ? std::min(n_rs_seq_max, draft.n_max) : draft.n_max;
+        int32_t max_draft = draft.n_max;
+        if (std::find(types.begin(), types.end(), COMMON_SPECULATIVE_TYPE_SUFFIX) != types.end()) {
+            max_draft = std::max<int32_t>(max_draft, 7);
+        }
+        const int32_t n = n_rs_seq_max >= 0 ? std::min(n_rs_seq_max, max_draft) : max_draft;
         return (uint32_t) std::max(0, n);
     }
 };

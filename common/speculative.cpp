@@ -3306,17 +3306,20 @@ struct common_speculative_impl_suffix : public common_speculative_impl {
         size_t n_fed = 0;
         int last_t = 0;
         int last_match = 0;
+        bool last_is_lookup = false;
         std::chrono::steady_clock::time_point round_start{};
         bool has_round_start = false;
     };
 
+    int t_mtp_base = 1;
     std::vector<seq_info> sinfos;
 
-    explicit common_speculative_impl_suffix(uint32_t n_seq)
+    common_speculative_impl_suffix(const common_params_speculative & params, uint32_t n_seq)
         : common_speculative_impl(COMMON_SPECULATIVE_TYPE_SUFFIX, n_seq, common_spec::DraftPolicy::kMaxT - 1)
+        , t_mtp_base(params.has_aux() ? std::clamp(params.draft.n_max + 1, 1, common_spec::DraftPolicy::kMaxT) : 1)
         , sinfos(n_seq)
     {
-        SPC_TRC("%s", "adding speculative implementation 'suffix'\n");
+        SPC_TRC("adding speculative implementation 'suffix' (t_mtp_base=%d)\n", t_mtp_base);
     }
 
     void begin(llama_seq_id seq_id, const llama_tokens & prompt) override {
@@ -3325,6 +3328,7 @@ struct common_speculative_impl_suffix : public common_speculative_impl {
         sinfo.n_fed = 0;
         sinfo.last_t = 0;
         sinfo.last_match = 0;
+        sinfo.last_is_lookup = false;
         sinfo.has_round_start = false;
         if (!prompt.empty()) {
             sinfo.drafter.append(prompt.data(), prompt.size());
@@ -3361,30 +3365,43 @@ struct common_speculative_impl_suffix : public common_speculative_impl {
                 sinfo.n_fed = prompt.size() + 1;
             }
 
-            constexpr int max_k = common_spec::DraftPolicy::kMaxT - 1;
-            int32_t buf[max_k];
+            constexpr int k_cap = common_spec::DraftPolicy::kMaxT - 1;
+            const int max_k = dp.n_max > 0 ? std::min(k_cap, dp.n_max) : k_cap;
+            int32_t buf[k_cap];
             const int k = sinfo.drafter.propose(max_k, buf);
             const int match = sinfo.drafter.last_match();
+            bool picked_lookup = false;
             if (k > 0) {
-                const auto pk = sinfo.policy.choose(1, k, match);
+                const auto pk = sinfo.policy.choose(t_mtp_base, k, match);
                 if (pk.lookup && pk.t > 1) {
                     const int n_take = std::min(k, pk.t - 1);
                     dp.result->assign(buf, buf + n_take);
+                    sinfo.last_is_lookup = true;
                     sinfo.last_t = n_take + 1;
                     sinfo.last_match = match;
                     sinfo.round_start = std::chrono::steady_clock::now();
                     sinfo.has_round_start = true;
+                    picked_lookup = true;
                 }
+            }
+            if (!picked_lookup && t_mtp_base > 1) {
+                sinfo.last_is_lookup = false;
+                sinfo.last_t = t_mtp_base;
+                sinfo.last_match = 0;
+                sinfo.round_start = std::chrono::steady_clock::now();
+                sinfo.has_round_start = true;
             }
         }
     }
 
     void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) override {
-        if (is_other) {
-            return;
-        }
         auto & sinfo = sinfos[seq_id];
         if (sinfo.last_t <= 1) {
+            return;
+        }
+        if (is_other != !sinfo.last_is_lookup || (is_other && t_mtp_base <= 1)) {
+            sinfo.last_t = 0;
+            sinfo.has_round_start = false;
             return;
         }
         double round_ms = 0.0;
@@ -3392,7 +3409,7 @@ struct common_speculative_impl_suffix : public common_speculative_impl {
             const auto dt = std::chrono::steady_clock::now() - sinfo.round_start;
             round_ms = std::chrono::duration<double, std::milli>(dt).count();
         }
-        sinfo.policy.observe(true, sinfo.last_t, n_accepted, sinfo.last_match, round_ms);
+        sinfo.policy.observe(!is_other, sinfo.last_t, n_accepted, is_other ? 0 : sinfo.last_match, round_ms);
         sinfo.last_t = 0;
         sinfo.has_round_start = false;
     }
@@ -3560,6 +3577,19 @@ void common_speculative_apply_env_overrides(common_params_speculative & spec) {
             }
             LOG_INF("%s: GGML_MOE_VERIFY_K5=1 raised draft.n_max %d -> %d (draft kv_window=%d)\n",
                     __func__, prev_n_max, spec.draft.n_max, spec.draft.kv_window);
+        }
+    }
+    const char * suffix_env = SPEC_ENV_STR("GGML_MOE_SUFFIX_DRAFT");
+    if (suffix_env != nullptr && std::atoi(suffix_env) != 0) {
+        const bool has_suffix = std::find(spec.types.begin(), spec.types.end(), COMMON_SPECULATIVE_TYPE_SUFFIX) != spec.types.end();
+        if (!has_suffix) {
+            if (spec.types.size() == 1 && spec.types[0] == COMMON_SPECULATIVE_TYPE_NONE) {
+                spec.types[0] = COMMON_SPECULATIVE_TYPE_SUFFIX;
+            } else {
+                spec.types.push_back(COMMON_SPECULATIVE_TYPE_SUFFIX);
+            }
+            LOG_INF("%s: GGML_MOE_SUFFIX_DRAFT=1 enabled suffix drafter (types=%s)\n",
+                    __func__, common_speculative_type_name_str(spec.types).c_str());
         }
     }
 }
@@ -4113,7 +4143,7 @@ common_speculative * common_speculative_init(common_params_speculative & params,
                 break;
             }
             case COMMON_SPECULATIVE_TYPE_SUFFIX: {
-                impls.push_back(std::make_unique<common_speculative_impl_suffix>(n_seq));
+                impls.push_back(std::make_unique<common_speculative_impl_suffix>(config.params, n_seq));
                 break;
             }
             default:
