@@ -7468,6 +7468,8 @@ void ggml_backend_cuda_profile_decode_end(const ggml_cuda_profile_cycle_info * i
     const double update_ms      = (double) (c1.host_update_us - c0.host_update_us) / 1000.0;
     const double update_fill_ms = (double) (c1.host_update_fill_us - c0.host_update_fill_us) / 1000.0;
     const double update_map_ms  = (double) (c1.host_update_map_us - c0.host_update_map_us) / 1000.0;
+    const double gpu_ring_wait_ms   = (double) (c1.gpu_ring_wait_us - c0.gpu_ring_wait_us) / 1000.0;
+    const double cpu_ring_gather_ms = (double) (c1.cpu_ring_gather_us - c0.cpu_ring_gather_us) / 1000.0;
     acc.facet_ms[FACET_EXPERT_STAGING] = c1.staging_gpu_ms - c0.staging_gpu_ms;
 
     const double wall_ms = (double) info->wall_us / 1000.0;
@@ -7477,6 +7479,10 @@ void ggml_backend_cuda_profile_decode_end(const ggml_cuda_profile_cycle_info * i
     const double sched_ms = (double) info->apply_us / 1000.0 +
         (double) std::max<int64_t>(0, info->compute_call_us - acc.backend_wall_us) / 1000.0 -
         (update_ms + prep_ms);
+    // host_ids_sync is a subset of sched_ms (the scheduler accumulates the
+    // ids sync waits inside the compute call it prices); the disjoint
+    // remainder is the scheduler cost outside those waits.
+    const double sched_excl_ids_ms = sched_ms - ids_sync_ms;
     double facet_sum = 0.0;
     for (int f = 0; f < FACET_COUNT; ++f) {
         facet_sum += acc.facet_ms[f];
@@ -7558,11 +7564,18 @@ void ggml_backend_cuda_profile_decode_end(const ggml_cuda_profile_cycle_info * i
     fprintf(stderr, "%-20s %8.2f ms (%5.1f%%)\n", "host_graph_build", build_ms, build_ms * pct);
     fprintf(stderr, "%-20s %8.2f ms (%5.1f%%)\n", "host_cache_serve", cache_serve_ms, cache_serve_ms * pct);
     fprintf(stderr, "%-20s %8.2f ms (%5.1f%%)\n", "host_submission", submission_ms, submission_ms * pct);
+    if (g_prof_mode == 2) {
+        fprintf(stderr, "%-20s %8.2f ms (%5.1f%%)  (un-clamped backend_ms)\n", "host_dispatch", backend_ms, backend_ms * pct);
+    }
     fprintf(stderr, "%-20s %8.2f ms (%5.1f%%)\n", "host_sched_overhead", sched_ms, sched_ms * pct);
     fprintf(stderr, "%-20s %8.2f ms (%5.1f%%)  (subset of host_sched_overhead)\n",
             "host_ids_sync", ids_sync_ms, ids_sync_ms * pct);
+    fprintf(stderr, "%-20s %8.2f ms (%5.1f%%)  (host_sched_overhead minus host_ids_sync)\n",
+            "host_sched_excl_ids", sched_excl_ids_ms, sched_excl_ids_ms * pct);
     fprintf(stderr, "%-20s %8.2f ms (%5.1f%%)  fill=%.2f map=%.2f (inside host_cache_serve)\n",
             "host_cache_update", update_ms, update_ms * pct, update_fill_ms, update_map_ms);
+    fprintf(stderr, "%-20s %8.2f ms (%5.1f%%)\n", "gpu_ring_wait", gpu_ring_wait_ms, gpu_ring_wait_ms * pct);
+    fprintf(stderr, "%-20s %8.2f ms (%5.1f%%)\n", "cpu_ring_gather", cpu_ring_gather_ms, cpu_ring_gather_ms * pct);
     fprintf(stderr, "%-20s %8.2f ms (%5.1f%%)\n", "host_sampling", tail_ms, tail_ms * pct);
     fprintf(stderr, "%-20s %8.2f ms (%5.1f%%)\n", "residual_unaccounted", residual_ms, residual_ms * pct);
     if (g_prof_mode == 2) {
@@ -7582,17 +7595,17 @@ void ggml_backend_cuda_profile_decode_end(const ggml_cuda_profile_cycle_info * i
             fprintf(fp, "%s%lld", f ? "," : "", (long long) acc.facet_calls[f]);
         }
         fprintf(fp, "],\"idle_gap_ms\":%.3f,\"graph_active_ms\":%.3f,\"chunks\":%lld,\"chunk_drops\":%lld,"
-                    "\"host_build_ms\":%.3f,\"host_cache_serve_ms\":%.3f,\"host_submission_ms\":%.3f,"
-                    "\"host_sched_ms\":%.3f,\"host_sampling_ms\":%.3f,\"backend_ms\":%.3f,"
+                    "\"host_build_ms\":%.3f,\"host_cache_serve_ms\":%.3f,\"host_submission_ms\":%.3f,\"host_dispatch_ms\":%.3f,"
+                    "\"host_sched_ms\":%.3f,\"host_sched_excl_ids_ms\":%.3f,\"host_sampling_ms\":%.3f,\"backend_ms\":%.3f,"
                     "\"residual_ms\":%.3f,\"graph_span_ms\":%.3f,\"residual_span_ms\":%.3f,\"cold_mb\":%.2f,\"fill_mb\":%.2f,\"hits\":%lld,\"colds\":%lld,"
                     "\"chunks_graph\":%lld,\"chunks_eager\":%lld,\"host_ids_sync_ms\":%.3f,"
-                    "\"host_update_ms\":%.3f,\"host_update_fill_ms\":%.3f,\"host_update_map_ms\":%.3f,"
+                    "\"host_update_ms\":%.3f,\"host_update_fill_ms\":%.3f,\"host_update_map_ms\":%.3f,\"gpu_ring_wait_ms\":%.3f,\"cpu_ring_gather_ms\":%.3f,"
                     "\"harvest_ms\":%.3f,\"other_top\":{",
                 acc.idle_gap_ms, acc.chunk_ms, (long long) acc.chunk_n, (long long) acc.chunk_drops,
-                build_ms, cache_serve_ms, submission_ms, sched_ms, tail_ms, backend_ms,
+                build_ms, cache_serve_ms, submission_ms, backend_ms, sched_ms, sched_excl_ids_ms, tail_ms, backend_ms,
                 residual_ms, acc.chunk_span_ms, residual_span_ms, cold_mb, fill_mb, (long long) hits, (long long) colds,
                 (long long) (acc.chunk_n - std::min(acc.chunk_eager_n, acc.chunk_n)),
-                (long long) acc.chunk_eager_n, ids_sync_ms, update_ms, update_fill_ms, update_map_ms,
+                (long long) acc.chunk_eager_n, ids_sync_ms, update_ms, update_fill_ms, update_map_ms, gpu_ring_wait_ms, cpu_ring_gather_ms,
                 acc.harvest_ms);
         bool prof_first_top = true;
         for (const auto & [k, v] : acc.other_top) {

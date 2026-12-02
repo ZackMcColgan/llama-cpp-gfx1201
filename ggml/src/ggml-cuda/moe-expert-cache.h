@@ -142,6 +142,8 @@ struct moe_cache_prof_t {
     int64_t host_update_us      = 0;  // moe_cache_update_host (whole call)
     int64_t host_update_fill_us = 0;  // moe_cache_update_host pass 1 (admissions/fills)
     int64_t host_update_map_us  = 0;  // moe_cache_update_host pass 2 (remap build + upload)
+    int64_t gpu_ring_wait_us   = 0;  // S5 in-graph ring wait (M2; stays 0 until the cold ring lands)
+    int64_t cpu_ring_gather_us = 0;  // S4 CPU gather worker (M2; stays 0 until the cold ring lands)
     double  staging_gpu_ms = 0.0;
 };
 void moe_cache_profile_snapshot(moe_cache_prof_t * out);

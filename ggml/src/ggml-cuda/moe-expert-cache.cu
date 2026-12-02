@@ -1374,6 +1374,8 @@ static int64_t g_prof_host_stage_us  = 0;
 static int64_t g_prof_host_update_us      = 0;
 static int64_t g_prof_host_update_fill_us = 0;
 static int64_t g_prof_host_update_map_us  = 0;
+static int64_t g_prof_gpu_ring_wait_us   = 0;  // S5 ring wait (M2 accumulates; 0 in Stage 0)
+static int64_t g_prof_cpu_ring_gather_us = 0;  // S4 gather worker (M2 accumulates; 0 in Stage 0)
 static double  g_prof_staging_gpu_ms = 0.0;
 struct moe_prof_host_timer {
     int64_t * acc;
@@ -14755,6 +14757,8 @@ void moe_cache_profile_snapshot(moe_cache_prof_t * out) {
     out->host_update_us      = g_prof_host_update_us;
     out->host_update_fill_us = g_prof_host_update_fill_us;
     out->host_update_map_us  = g_prof_host_update_map_us;
+    out->gpu_ring_wait_us   = g_prof_gpu_ring_wait_us;
+    out->cpu_ring_gather_us = g_prof_cpu_ring_gather_us;
     out->staging_gpu_ms = g_prof_staging_gpu_ms;
 }
 
