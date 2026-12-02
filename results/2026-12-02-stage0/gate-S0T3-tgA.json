@@ -1,0 +1,14 @@
+﻿{
+    "work_order":  "S0T3",
+    "step_id":  "tgA",
+    "git_sha":  "a385bc4f1e248312f7d747ccd4e4623e5bd93842",
+    "pre_vram_mib":  2809,
+    "script":  "C:\\Users\\zackm\\s0-tg.ps1",
+    "args":  "-Plan A",
+    "exit_code":  null,
+    "elapsed_s":  753,
+    "verdict":  "RAN",
+    "strata_restarted_healthy":  true,
+    "log":  "C:\\Users\\zackm\\gate-results\\S0T3-tgA-20261202-124533.log",
+    "timestamp":  "20261202-124533"
+}

@@ -1,0 +1,11 @@
+host_sched_excl_ids: count=709
+   first: host_sched_excl_ids   3100.93 ms ( 75.2%)  (host_sched_overhead minus host_ids_sync)
+host_dispatch: count=709
+   first: host_dispatch          997.28 ms ( 24.2%)  (un-clamped backend_ms)
+gpu_ring_wait: count=709
+   first: gpu_ring_wait            0.00 ms (  0.0%)
+cpu_ring_gather: count=709
+   first: cpu_ring_gather          0.00 ms (  0.0%)
+host_submission: count=709
+   first: host_submission        710.67 ms ( 17.2%)
+host_sched : count=0

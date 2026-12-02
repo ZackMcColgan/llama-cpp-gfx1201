@@ -1,0 +1,7 @@
+rows: 709
+missing keys: []
+max |excl_ids + ids_sync - sched| = 0.000000 ms  (tolerance 0.001, kill 0.01)
+host_dispatch != backend rows: 0; backend>0 rows: 709
+ring fields nonzero rows: 0
+width histogram: {2: 98, 4096: 22, 1232: 2, 4092: 2, 4: 86, 1: 411, 3: 88}
+AGGREGATION VERDICT: PASS

@@ -1,0 +1,14 @@
+﻿{
+    "work_order":  "S0T3",
+    "step_id":  "tgB",
+    "git_sha":  "a385bc4f1e248312f7d747ccd4e4623e5bd93842",
+    "pre_vram_mib":  2807,
+    "script":  "C:\\Users\\zackm\\s0-tg.ps1",
+    "args":  "-Plan B",
+    "exit_code":  null,
+    "elapsed_s":  740,
+    "verdict":  "RAN",
+    "strata_restarted_healthy":  true,
+    "log":  "C:\\Users\\zackm\\gate-results\\S0T3-tgB-20261202-125845.log",
+    "timestamp":  "20261202-125845"
+}
