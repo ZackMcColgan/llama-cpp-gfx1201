@@ -51,7 +51,7 @@ static bool llama_moe_host_pool_fenced(const char * func) {
         static bool logged = false;
         if (!logged) {
             logged = true;
-            LLAMA_LOG_INFO("%s: host_pool=DISABLED (0.0 MiB): MOE_HOST_POOL_MIB=0 / GGML_MOE_COLD_RING "
+            LLAMA_LOG_WARN("%s: host_pool=DISABLED (0.0 MiB): MOE_HOST_POOL_MIB=0 / GGML_MOE_COLD_RING "
                            "fence active -- the pinned host expert pool stays at zero bytes and every "
                            "loader pool-enable/budget call is a no-op\n", func);
         }

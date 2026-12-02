@@ -68,7 +68,7 @@ void moe_cold_ring_init(int device) {
 
     g_cold_ring_pinned = (size_t) MOE_COLD_RING_TOTAL_BYTES + (size_t) MOE_COLD_RING_HEADER_BYTES;
     atexit(moe_cold_ring_free);
-    GGML_LOG_INFO("%s: cold_ring=%.1f MiB (%d x %.1f MiB) pinned host staging ring allocated "
+    GGML_LOG_WARN("%s: cold_ring=%.1f MiB (%d x %.1f MiB) pinned host staging ring allocated "
                   "(hipHostMalloc, DMA staging source for hipMemcpyAsync into VRAM) + %d B "
                   "header/control page; total pinned %.1f MiB\n", __func__,
                   (double) MOE_COLD_RING_TOTAL_BYTES / (1024.0 * 1024.0),
