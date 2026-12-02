@@ -54,8 +54,8 @@ constexpr uint64_t HEADER_SIZE      = 4096;
 constexpr uint64_t EXPERT_SIZE      = 1ull << 20;           // 1 MiB
 constexpr uint32_t EXPERTS_PER_SLOT = 60;
 constexpr uint64_t PAYLOAD_SIZE     = EXPERT_SIZE * EXPERTS_PER_SLOT; // 60 MiB
-constexpr int      CRC_SEGMENTS     = 1920;                 // per slot
-constexpr uint64_t SEG_SIZE         = PAYLOAD_SIZE / CRC_SEGMENTS;    // 32768
+constexpr int      CRC_SEGMENTS     = 3840;                 // per slot
+constexpr uint64_t SEG_SIZE         = PAYLOAD_SIZE / CRC_SEGMENTS;    // 16384
 constexpr uint32_t CRC32C_POLY      = 0x82F63B78u;          // reflected Castagnoli
 
 static_assert(PAYLOAD_SIZE % CRC_SEGMENTS == 0, "segments must divide payload");
@@ -326,28 +326,40 @@ void producer_thread(shared_state * st, int slot, int fills) {
         }
         uint64_t n = (uint64_t) f * SLOT_COUNT + (uint64_t) slot; // global seq
         auto t0 = clock_type::now();
-        // Generate payload in 4 contiguous quarters with independent CRC
-        // chains (removes the serial CRC latency bottleneck), then combine.
-        constexpr int QUARTERS = 4;
-        constexpr uint64_t QSIZE = PAYLOAD_SIZE / QUARTERS;
-        uint32_t sub_crc[QUARTERS];
-        for (int q = 0; q < QUARTERS; q++) {
-            uint64_t * buf = reinterpret_cast<uint64_t *>(payload + (uint64_t) q * QSIZE);
-            uint64_t seed = 0x9E3779B97F4A7C15ull ^ (n * 0x2545F4914F6CDD1Dull) ^
-                            ((uint64_t)(q + 1) * 0x100000001B3ull) ^ ((uint64_t) slot << 32);
-            uint64_t s = seed | 1ull;
-            uint64_t crc = 0xFFFFFFFFull;
-            const uint64_t words = QSIZE / 8;
-            for (uint64_t i = 0; i < words; i++) {
-                s ^= s >> 12; s ^= s << 25; s ^= s >> 27;
-                uint64_t v = s * 0x2545F4914F6CDD1Dull;
-                buf[i] = v;
-                crc = _mm_crc32_u64(crc, v);
+        // Pass 1: generate the payload with 8 independent xorshift64*
+        // streams (no serial dependency chain; streaming stores).
+        // Pass 2: CRC-32C with 8 independent intrinsic chains over
+        // contiguous eighths, combined with crc32c_combine. (A single
+        // fused generate+CRC pass is latency-bound at ~3.4 GB/s/thread
+        // and made run 1 producer-bound; the two-pass form is not.)
+        uint64_t * buf = reinterpret_cast<uint64_t *>(payload);
+        const uint64_t words = PAYLOAD_SIZE / 8;
+        {
+            uint64_t base_seed = 0x9E3779B97F4A7C15ull ^ (n * 0x2545F4914F6CDD1Dull) ^
+                                 ((uint64_t) slot << 32) ^ 0xA0761D6478BD642Full;
+            uint64_t s[8];
+            for (int k = 0; k < 8; k++) s[k] = (base_seed ^ (0x9E3779B97F4A7C15ull * (uint64_t)(k + 1))) | 1ull;
+            for (uint64_t i = 0; i < words; i += 8) {
+                for (int k = 0; k < 8; k++) {
+                    s[k] ^= s[k] >> 12; s[k] ^= s[k] << 25; s[k] ^= s[k] >> 27;
+                    buf[i + k] = s[k] * 0x2545F4914F6CDD1Dull;
+                }
             }
-            sub_crc[q] = (uint32_t)(crc ^ 0xFFFFFFFFull);
         }
-        uint32_t crc = sub_crc[0];
-        for (int q = 1; q < QUARTERS; q++) crc = crc32c_combine(crc, sub_crc[q], QSIZE);
+        uint32_t crc;
+        {
+            constexpr int CHAINS = 8;
+            const uint64_t chain_words = words / CHAINS;
+            uint32_t sub[CHAINS];
+            for (int k = 0; k < CHAINS; k++) {
+                const uint64_t * p = buf + (uint64_t) k * chain_words;
+                uint64_t c = 0xFFFFFFFFull;
+                for (uint64_t i = 0; i < chain_words; i++) c = _mm_crc32_u64(c, p[i]);
+                sub[k] = (uint32_t)(c ^ 0xFFFFFFFFull);
+            }
+            crc = sub[0];
+            for (int k = 1; k < CHAINS; k++) crc = crc32c_combine(crc, sub[k], chain_words * 8);
+        }
         auto t1 = clock_type::now();
         // Publish: fields first, release fence, sequence number last.
         slot_header * hdr = header_of(st->ring_host, slot);
@@ -416,6 +428,7 @@ bool cpu_selftest() {
 struct arm_stats {
     bool ran = false;
     double mean_ms = 0, p95_ms = 0, agg_gbps = 0, mean_gbps = 0;
+    double gpu_cycle_ms = 0;   // sum of per-slot GPU spans (ev0->ev2) per cycle
     double copy_ms = -1, kernel_ms = -1, fill_ms_mean = 0;
     double producer_bound_frac = 0;
     uint64_t crc_errors = 0;
@@ -472,7 +485,7 @@ arm_stats run_arm(const char * name, bool dma, uint8_t * ring_host, uint8_t * ri
     }
 
     std::vector<double> t_done_rel(total_slots, 0.0);
-    std::vector<double> copy_ms(total_slots, 0.0), kern_ms(total_slots, 0.0);
+    std::vector<double> copy_ms(total_slots, 0.0), kern_ms(total_slots, 0.0), span_ms(total_slots, 0.0);
     std::vector<double> ready_lag(total_slots, 0.0);
     auto bench_t0 = clock_type::now();
     double prev_done = 0.0;
@@ -514,7 +527,8 @@ arm_stats run_arm(const char * name, bool dma, uint8_t * ring_host, uint8_t * ri
         t_done_rel[n] = done_t;
         prev_done = done_t;
 
-        float e_copy = 0, e_kern = 0;
+        float e_copy = 0, e_kern = 0, e_span = 0;
+        HIP_CHECK(hipEventElapsedTime(&e_span, g->ev0, g->ev2));
         if (dma) {
             HIP_CHECK(hipEventElapsedTime(&e_copy, g->ev0, g->ev1));
             HIP_CHECK(hipEventElapsedTime(&e_kern, g->ev1, g->ev2));
@@ -523,6 +537,7 @@ arm_stats run_arm(const char * name, bool dma, uint8_t * ring_host, uint8_t * ri
         }
         copy_ms[n] = e_copy;
         kern_ms[n] = e_kern;
+        span_ms[n] = e_span;
 
         if (g->h_result->ok != 1u) {
             crc_errors++;
@@ -563,6 +578,15 @@ arm_stats run_arm(const char * name, bool dma, uint8_t * ring_host, uint8_t * ri
         ksum += kern_ms[n];
         fsum += st.fill_ms[n];
     }
+    // GPU transport time per cycle: sum of the 4 slots' GPU spans
+    // (copy + verify kernels) within each steady-state wraparound.
+    double gsum = 0;
+    for (int w = 1; w < wraps; w++) {
+        double cyc = 0;
+        for (int sIdx = 0; sIdx < SLOT_COUNT; sIdx++) cyc += span_ms[w * SLOT_COUNT + sIdx];
+        gsum += cyc;
+    }
+    out.gpu_cycle_ms = gsum / (double) (wraps - 1);
     out.copy_ms = dma ? csum / steady_slots : -1.0;
     out.kernel_ms = ksum / steady_slots;
     out.fill_ms_mean = fsum / steady_slots;
@@ -576,7 +600,10 @@ void print_arm_report(const char * name, const arm_stats & a) {
     std::printf("[%s] slots_completed=%" PRIu64 " crc_errors=%" PRIu64 "\n",
                 name, a.slots_done, a.crc_errors);
     std::printf("[%s] ms_per_cycle mean=%.3f p95=%.3f\n", name, a.mean_ms, a.p95_ms);
-    std::printf("[%s] effective_gbps mean_rate=%.2f aggregate=%.2f\n", name, a.mean_gbps, a.agg_gbps);
+    std::printf("[%s] gpu_transport_ms_per_cycle mean=%.3f (sum of per-slot GPU spans)\n", name, a.gpu_cycle_ms);
+    std::printf("[%s] effective_gbps mean_rate=%.2f aggregate=%.2f gpu_span_rate=%.2f\n",
+                name, a.mean_gbps, a.agg_gbps,
+                (240.0 * 1048576.0 / 1e9) / (a.gpu_cycle_ms / 1000.0));
     if (a.copy_ms >= 0) std::printf("[%s] dma_copy_ms_per_slot mean=%.3f\n", name, a.copy_ms);
     std::printf("[%s] consumer_kernel_ms_per_slot mean=%.3f\n", name, a.kernel_ms);
     std::printf("[%s] producer_fill_ms_per_slot mean=%.3f producer_bound_frac=%.3f\n",
