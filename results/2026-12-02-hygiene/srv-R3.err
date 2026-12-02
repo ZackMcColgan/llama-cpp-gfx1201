@@ -1,0 +1,127 @@
+0.00.072.378 I srv  llama_server: initializing ...
+0.00.072.388 I cmn  common_param: common_params_print_info: verbosity = 3 (adjust with the `-lv N` CLI arg)
+0.00.333.686 W srv  server_setup: security: no API key is set and CORS allows all origins (see https://github.com/ggml-org/llama.cpp/pull/25655)
+0.00.339.464 I srv    load_model: loading model 'C:\AI\Strata-data\models\gyro-Gyro-S\Signal-2-Flash-Next-Gyro-S-TQ1_0.gguf'
+0.01.008.049 W llama_model_loader: tensor overrides to CPU are used with mmap enabled - consider using --load-mode none for better performance
+0.01.277.240 W hipMalloc[0] #1: 4216.324 MiB
+0.06.096.110 W ggml_backend_cuda_host_map_buffer_type_alloc_buffer: host expert master is not file-mapped (load mode without mmap); the set is held as a pageable copy instead of being read from disk on demand
+0.06.096.573 W report_host_expert_placement: host experts: pinned 0.0 MiB of 24600.0 MiB (cap 14396.2 MiB), pageable 24600.0 MiB, 144/144 pool sources registered; auto -> a pinned per-EXPERT pool of 14396.2 MiB of 24600.0 MiB: the arena's complement, plus mirrored residents while capacity lasts
+0.06.102.225 W moe_cache_preflight: auto arena on device 0 would be 4314.0 MiB (free 8922.0 - reserve 1024.0 - aux 3584.0) < floor 4428.0 MiB (host experts 24600.0 MiB); disabling the MoE expert cache for this run -- a starved arena is slower than the CPU expert path.  Set MOE_EXPERT_CACHE_MIB=0 to silence, or free VRAM / lower MOE_EXPERT_CACHE_RESERVE_MIB=1024.
+0.06.157.472 I common_draft_reserve_estimate: draft reserve estimate for 'C:\AI\rdna-spike\models\mtp-Qwen3.8-Flash-Next-draft.gguf': weights 2562 + kv 57 (1 x 1 layers, 2 kv heads, 256/256 head dims, indexer no) + compute 768 + slack 192 = 3579 MiB (n_ctx 131072, kv cells 65792, MTP draft window)
+0.06.157.491 W common_init_result: slab draft reserve derived from 'C:\AI\rdna-spike\models\mtp-Qwen3.8-Flash-Next-draft.gguf': draft CONTEXT 1017 MiB (kv 57 + compute 768 + slack 192); the draft's 2562 MiB of weights are loaded BEFORE this slab and are measured from the free VRAM instead of reserved.  The reserve is headroom + this.
+0.06.157.557 I common_speculative_load_model: loading draft model 'C:\AI\rdna-spike\models\mtp-Qwen3.8-Flash-Next-draft.gguf'
+0.06.422.386 W hipMalloc[0] #2: 1917.900 MiB
+0.08.849.532 W hipMalloc[0] #3: 1248.000 MiB
+0.08.851.753 W hipMalloc[0] #4: 3.188 MiB
+0.08.872.066 W hipMalloc[0] #5: 900.562 MiB
+0.08.884.716 W hipMalloc[0] #6: 204.006 MiB
+0.08.886.349 W hipMalloc[0] #7: 0.750 MiB
+0.08.893.119 W hipMalloc[0] #8: 192.000 MiB
+0.08.928.682 W resolve_fused_ops: derived kq mask flash attention was not used in the probe graph, set to disabled
+0.08.928.688 W resolve_fused_ops: derived kq mask flash attention not supported, set to disabled
+0.08.928.691 W resolve_fused_ops: note: the derived kq mask is implemented by the MMA and the tile flash attention kernels; it is disabled here because neither served this graph (or the node did not reach the GPU)
+0.09.094.655 W hipMalloc[0] #9: 1745.202 MiB
+0.09.457.434 I cmn          init: llama threadpool init, n_threads = 8
+0.09.751.144 W hipMalloc[0] #10: 32.000 MiB
+0.12.791.375 W hipMalloc[0] #11: 0.125 MiB
+0.12.803.543 W hipMalloc[0] #12: 52.203 MiB
+0.12.803.869 W hipMalloc[0] #13: 0.266 MiB
+0.12.812.278 W hipMalloc[0] #14: 14.440 MiB
+0.12.813.554 I srv    load_model: initializing, n_slots = 4, n_ctx_slot = 131072, kv_unified = 'true'
+0.12.813.571 I srv    load_model: KV admission: on, reserve = 32768 cells/request, unified = true
+0.12.813.573 I srv    load_model: prefill admission: fair share = on, chunk = n_ubatch, skew = 1, duty = 16, no-decode = n_batch
+0.12.834.018 W hipMalloc[0] #15: 14.440 MiB
+0.12.838.869 W hipMalloc[0] #16: 3.247 MiB
+0.12.840.161 W hipMalloc[0] #17: 32.000 MiB
+0.12.840.268 W hipMalloc[0] #18: 0.031 MiB
+0.12.841.300 W hipMalloc[0] #19: 0.125 MiB
+0.12.861.042 I srv          init: tool text: 33 special-token strings are kept as text in tool results and tool-call arguments, 27 in assistant text
+0.12.861.065 W srv          init: chat template supports preserving reasoning, it is enabled by default (may use more tokens, disable via --no-reasoning-preserve)
+0.12.861.100 I srv  server_run_i: model loaded
+0.12.861.239 I srv  server_on_li: listening on http://127.0.0.1:8099
+0.14.009.730 I slot       select: id  0 | task -1 | selected slot by LRU, n_tokens = 0, t_last = -1
+0.14.009.996 I slot launch_slot_: id  0 | task 0 | processing task, is_child = 0
+0.14.010.005 I srv  park_idle_sl: idle slot parking: on
+0.17.941.355 W hipMalloc[0] #20: 33.649 MiB
+0.21.373.260 W hipMalloc[0] #21: 33.649 MiB
+0.24.671.105 W hipMalloc[0] #22: 33.649 MiB
+0.28.482.954 W hipMalloc[0] #23: 33.649 MiB
+0.58.735.984 I slot print_timing: id  0 | task 0 | prompt processing, n_tokens =   4096, progress = 0.08, t =  43.20 s / 94.80 tokens per second
+1.48.793.360 I slot print_timing: id  0 | task 0 | prompt processing, n_tokens =   8192, progress = 0.16, t =  94.25 s / 86.92 tokens per second
+2.39.489.760 I slot print_timing: id  0 | task 0 | prompt processing, n_tokens =  12288, progress = 0.24, t = 144.94 s / 84.78 tokens per second
+3.32.054.383 I slot print_timing: id  0 | task 0 | prompt processing, n_tokens =  16384, progress = 0.33, t = 197.51 s / 82.95 tokens per second
+4.24.427.301 I slot print_timing: id  0 | task 0 | prompt processing, n_tokens =  20480, progress = 0.41, t = 249.88 s / 81.96 tokens per second
+5.17.669.439 I slot print_timing: id  0 | task 0 | prompt processing, n_tokens =  24576, progress = 0.49, t = 303.13 s / 81.08 tokens per second
+6.10.181.064 I slot print_timing: id  0 | task 0 | prompt processing, n_tokens =  28672, progress = 0.57, t = 355.27 s / 80.70 tokens per second
+7.02.606.896 I slot print_timing: id  0 | task 0 | prompt processing, n_tokens =  32768, progress = 0.65, t = 408.03 s / 80.31 tokens per second
+7.06.573.190 W hipMalloc[0] #24: 37.800 MiB
+7.55.881.884 I slot print_timing: id  0 | task 0 | prompt processing, n_tokens =  36864, progress = 0.73, t = 461.32 s / 79.91 tokens per second
+7.59.858.612 W hipMalloc[0] #25: 42.000 MiB
+8.51.124.804 I slot print_timing: id  0 | task 0 | prompt processing, n_tokens =  40960, progress = 0.81, t = 516.54 s / 79.30 tokens per second
+8.54.982.244 W hipMalloc[0] #26: 46.200 MiB
+9.45.436.086 I slot print_timing: id  0 | task 0 | prompt processing, n_tokens =  45056, progress = 0.89, t = 570.87 s / 78.92 tokens per second
+10.14.538.034 W srv          stop: cancel task, id_task = 0
+10.27.289.236 I slot       select: id  1 | task -1 | selected slot by LRU, n_tokens = 0, t_last = -1
+10.27.291.098 I slot launch_slot_: id  1 | task 13 | processing task, is_child = 0
+10.27.301.315 I slot      release: id  0 | task 0 | stop processing: n_tokens = 46288, truncated = 0
+10.30.995.670 W hipMalloc[0] #27: 51.713 MiB
+10.30.998.045 W hipMalloc[0] #28: 51.713 MiB
+11.17.534.819 I slot print_timing: id  1 | task 13 | prompt processing, n_tokens =   4096, progress = 0.08, t =  49.69 s / 82.43 tokens per second
+11.21.373.866 W hipMalloc[0] #29: 55.913 MiB
+11.21.376.224 W hipMalloc[0] #30: 55.913 MiB
+12.09.858.144 I slot print_timing: id  1 | task 13 | prompt processing, n_tokens =   8192, progress = 0.16, t = 102.03 s / 80.29 tokens per second
+12.13.315.633 W hipMalloc[0] #31: 60.113 MiB
+12.13.317.956 W hipMalloc[0] #32: 60.113 MiB
+12.58.485.703 I slot print_timing: id  1 | task 13 | prompt processing, n_tokens =  12288, progress = 0.24, t = 150.66 s / 81.56 tokens per second
+13.02.059.973 W hipMalloc[0] #33: 64.312 MiB
+13.02.062.426 W hipMalloc[0] #34: 64.312 MiB
+13.47.917.028 I slot print_timing: id  1 | task 13 | prompt processing, n_tokens =  16384, progress = 0.33, t = 200.07 s / 81.89 tokens per second
+13.51.394.721 W hipMalloc[0] #35: 68.513 MiB
+13.51.397.404 W hipMalloc[0] #36: 68.513 MiB
+14.37.066.095 I slot print_timing: id  1 | task 13 | prompt processing, n_tokens =  20480, progress = 0.41, t = 249.21 s / 82.18 tokens per second
+14.40.479.575 W hipMalloc[0] #37: 72.713 MiB
+14.40.482.236 W hipMalloc[0] #38: 72.713 MiB
+15.26.175.684 I slot print_timing: id  1 | task 13 | prompt processing, n_tokens =  24576, progress = 0.49, t = 298.33 s / 82.38 tokens per second
+15.29.707.125 W hipMalloc[0] #39: 76.913 MiB
+15.29.710.035 W hipMalloc[0] #40: 76.913 MiB
+16.15.616.749 I slot print_timing: id  1 | task 13 | prompt processing, n_tokens =  28672, progress = 0.57, t = 347.78 s / 82.44 tokens per second
+16.19.144.178 W hipMalloc[0] #41: 81.113 MiB
+16.19.147.403 W hipMalloc[0] #42: 81.113 MiB
+17.05.600.412 I slot print_timing: id  1 | task 13 | prompt processing, n_tokens =  32768, progress = 0.65, t = 397.75 s / 82.38 tokens per second
+17.09.404.319 W hipMalloc[0] #43: 85.312 MiB
+17.56.169.029 I slot print_timing: id  1 | task 13 | prompt processing, n_tokens =  36864, progress = 0.73, t = 448.31 s / 82.23 tokens per second
+18.46.743.415 I slot print_timing: id  1 | task 13 | prompt processing, n_tokens =  40960, progress = 0.81, t = 498.91 s / 82.10 tokens per second
+18.50.257.139 W hipMalloc[0] #44: 93.713 MiB
+19.37.303.823 I slot print_timing: id  1 | task 13 | prompt processing, n_tokens =  45056, progress = 0.89, t = 549.46 s / 82.00 tokens per second
+20.14.642.136 W srv          stop: cancel task, id_task = 13
+20.15.968.270 I slot       select: id  0 | task -1 | selected slot by LCP similarity, f_sim_best = 0.919 (> 0.100 thold), f_keep = 1.000
+20.15.987.170 I slot launch_slot_: id  0 | task 27 | processing task, is_child = 0
+20.16.008.619 I slot      release: id  1 | task 13 | stop processing: n_tokens = 46288, truncated = 0
+20.19.885.238 W hipMalloc[0] #45: 99.225 MiB
+21.08.114.114 I slot print_timing: id  0 | task 27 | prompt processing, n_tokens =   4092, progress = 1.00, t =  51.55 s / 79.38 tokens per second
+21.08.214.798 W hipMalloc[0] #46: 414.026 MiB
+21.08.345.961 W hipMalloc[0] #47: 565.237 MiB
+21.10.370.154 W hipMalloc[0] #48: 1.455 MiB
+21.10.378.526 W hipMalloc[0] #49: 3.204 MiB
+21.10.874.834 W hipMalloc[0] #50: 1.043 MiB
+21.12.003.524 W hipMalloc[0] #51: 1.091 MiB
+21.12.822.226 W hipMalloc[0] #52: 1.043 MiB
+21.36.822.409 I slot print_timing: id  0 | task 27 | n_gen =    101, tg =   3.78 t/s, tg_3s =   3.82 t/s
+21.38.389.992 I slot print_timing: id  0 | task 27 | prompt eval time =   54364.75 ms /  4096 tokens (   13.27 ms per token,    75.34 tokens per second)
+21.38.389.999 I slot print_timing: id  0 | task 27 |        eval time =   28010.00 ms /   104 tokens (  271.94 ms per token,     3.68 tokens per second)
+21.38.390.002 I slot print_timing: id  0 | task 27 |       total time =   82374.75 ms /  4200 tokens
+21.38.390.099 I slot print_timing: id  0 | task 27 |    graphs reused =         23
+21.38.390.105 I slot print_timing: id  0 | task 27 |   graph reallocs =         24    /     0        (same size) / (changed size)
+21.38.390.760 I slot print_timing: id  0 | task 27 | draft acceptance = 0.88462 (   46 accepted /    52 generated), mean len =  2.64
+21.38.415.791 I slot      release: id  0 | task 27 | stop processing: n_tokens = 50488, truncated = 0
+21.38.570.220 I slot       select: id  0 | task -1 | selected slot by LCP similarity, f_sim_best = 1.000 (> 0.100 thold), f_keep = 0.998
+21.38.570.799 I slot launch_slot_: id  0 | task 89 | processing task, is_child = 0
+21.38.589.801 I slot park_idle_sl: id  1 | task -1 | cannot park the idle slot: saving it to the prompt cache and clearing it
+21.58.596.276 I slot print_timing: id  0 | task 89 | n_gen =    100, tg =   5.26 t/s, tg_3s =   5.32 t/s
+22.00.468.647 I slot print_timing: id  0 | task 89 | prompt eval time =     871.32 ms /     4 tokens (  217.83 ms per token,     4.59 tokens per second)
+22.00.468.653 I slot print_timing: id  0 | task 89 |        eval time =   20674.59 ms /   107 tokens (  195.04 ms per token,     5.13 tokens per second)
+22.00.468.668 I slot print_timing: id  0 | task 89 |       total time =   21545.91 ms /   111 tokens
+22.00.468.676 I slot print_timing: id  0 | task 89 |    graphs reused =         41
+22.00.468.677 I slot print_timing: id  0 | task 89 |   graph reallocs =         29    /     0        (same size) / (changed size)
+22.00.468.683 I slot print_timing: id  0 | task 89 | draft acceptance = 0.79661 (   47 accepted /    59 generated), mean len =  2.52
+22.00.469.776 I slot      release: id  0 | task 89 | stop processing: n_tokens = 50491, truncated = 0

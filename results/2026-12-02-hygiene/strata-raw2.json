@@ -1,0 +1,47 @@
+{
+    "ts":  "2026-12-02T11:22:08.6686041-06:00",
+    "attempts":  [
+                     {
+                         "kind":  "v1-completions-turn1",
+                         "result":  {
+                                        "path":  "/v1/completions",
+                                        "status":  "ERR",
+                                        "elapsed_ms":  424,
+                                        "error":  "The remote server returned an error: (404) Not Found.",
+                                        "body":  ""
+                                    }
+                     }
+                 ],
+    "turns":  [
+                  {
+                      "turn":  1,
+                      "path":  "/v1/chat/completions",
+                      "result":  {
+                                     "path":  "/v1/chat/completions",
+                                     "status":  200,
+                                     "elapsed_ms":  82182,
+                                     "body":  "{\"id\": \"chatcmpl-770b42ec67af486c8f8572c0\", \"object\": \"chat.completion\", \"created\": 1796232129, \"model\": \"qwen3.8-flash-next-gyro-gyro-s\", \"choices\": [{\"index\": 0, \"message\": {\"role\": \"assistant\", \"content\": null, \"reasoning_content\": \"We need answer user\u0027s request: \\\"In three sentences, summarize the document\u0027s main technical themes.\\\" Need likely concise. Need consider document is repetitive sections alternating between MoE/speculative decoding/memory/KV cache and TypeScript function review. Need summarize main technical themes in three sentences. Need ensure exactly three sentences? Probably yes. Need maybe mention mixture-of-experts routing, speculative decoding, GPU memory hierarchy/KV cache quantization, and TypeScript data processing bug fixes. Three sentences: 1) systems analysis of MoE routing, speculative decoding, GPU memory hierarchy, KV cache quantization. 2) TypeScript function review for thread records: mutation\"}, \"finish_reason\": \"length\"}], \"usage\": {\"prompt_tokens\": 50436, \"completion_tokens\": 128, \"total_tokens\": 50564, \"prompt_tokens_details\": {\"cached_tokens\": 0}}, \"timings\": {\"cache_n\": 0, \"prompt_n\": 50436, \"prompt_ms\": 78583.7, \"prompt_per_token_ms\": 1.558, \"prompt_per_second\": 641.8, \"predicted_n\": 128, \"predicted_ms\": 3530.6, \"predicted_per_token_ms\": 27.583, \"predicted_per_second\": 36.3, \"draft_n\": 64, \"draft_n_accepted\": 58}}"
+                                 }
+                  },
+                  {
+                      "turn":  2,
+                      "path":  "/v1/chat/completions",
+                      "result":  {
+                                     "path":  "/v1/chat/completions",
+                                     "status":  200,
+                                     "elapsed_ms":  3257,
+                                     "body":  "{\"id\": \"chatcmpl-919d1b8f0904418e970e6b3d\", \"object\": \"chat.completion\", \"created\": 1796232211, \"model\": \"qwen3.8-flash-next-gyro-gyro-s\", \"choices\": [{\"index\": 0, \"message\": {\"role\": \"assistant\", \"content\": \"The document repeatedly presents two core technical themes: mixture-of-experts routing, speculative decoding, GPU memory hierarchy, and KV-cache quantization for large language model inference. It also repeatedly asks for a TypeScript function review involving filtering deleted threads, sorting by `updatedAt`, joining project names efficiently with a `Map`, avoiding mutation, and handling missing timestamps safely. Overall, the\", \"reasoning_content\": \"We need answer user\u0027s request. Need summarize document\u0027s main technical themes in three sentences. Document is repetitive sections alternating between MoE/speculative decoding/memory/KV cache and TypeScript function review. Need concise three sentences. Ensure no extra. Final only three sentences.\\n\"}, \"finish_reason\": \"length\"}], \"usage\": {\"prompt_tokens\": 50436, \"completion_tokens\": 128, \"total_tokens\": 50564, \"prompt_tokens_details\": {\"cached_tokens\": 50431}}, \"timings\": {\"cache_n\": 50431, \"prompt_n\": 5, \"prompt_ms\": 85.8, \"prompt_per_token_ms\": 17.16, \"prompt_per_second\": 58.3, \"predicted_n\": 128, \"predicted_ms\": 3144.8, \"predicted_per_token_ms\": 24.569, \"predicted_per_second\": 40.7, \"draft_n\": 78, \"draft_n_accepted\": 60}}"
+                                 }
+                  },
+                  {
+                      "turn":  3,
+                      "path":  "/v1/chat/completions",
+                      "result":  {
+                                     "path":  "/v1/chat/completions",
+                                     "status":  200,
+                                     "elapsed_ms":  3259,
+                                     "body":  "{\"id\": \"chatcmpl-3d1c15a85ee14b56ab2b6127\", \"object\": \"chat.completion\", \"created\": 1796232214, \"model\": \"qwen3.8-flash-next-gyro-gyro-s\", \"choices\": [{\"index\": 0, \"message\": {\"role\": \"assistant\", \"content\": \"The document repeatedly presents two core technical themes: mixture-of-experts routing, speculative decoding, GPU memory hierarchy, and KV-cache quantization for large language model inference. It also repeatedly asks for a TypeScript function review involving filtering deleted threads, sorting by `updatedAt`, joining project names efficiently with a `Map`, avoiding mutation, and handling missing timestamps safely. Overall, the\", \"reasoning_content\": \"We need answer user\u0027s request. Need summarize document\u0027s main technical themes in three sentences. Document is repetitive sections alternating between MoE/speculative decoding/memory/KV cache and TypeScript function review. Need concise three sentences. Ensure no extra. Final only three sentences.\\n\"}, \"finish_reason\": \"length\"}], \"usage\": {\"prompt_tokens\": 50436, \"completion_tokens\": 128, \"total_tokens\": 50564, \"prompt_tokens_details\": {\"cached_tokens\": 50431}}, \"timings\": {\"cache_n\": 50431, \"prompt_n\": 5, \"prompt_ms\": 92.4, \"prompt_per_token_ms\": 18.48, \"prompt_per_second\": 54.1, \"predicted_n\": 128, \"predicted_ms\": 3140.1, \"predicted_per_token_ms\": 24.532, \"predicted_per_second\": 40.8, \"draft_n\": 78, \"draft_n_accepted\": 60}}"
+                                 }
+                  }
+              ]
+}
