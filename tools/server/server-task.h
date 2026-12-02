@@ -427,6 +427,11 @@ struct server_task_result_cmpl_final : server_task_result {
     std::string stopping_word;
     stop_type stop = STOP_TYPE_NONE;
 
+    // S9a determinism harness metadata (additive; populated by send_final_response)
+    llama_token first_token_id = -1;
+    bool        logits_finite  = true;
+    int64_t     graph_aborts   = 0;
+
     bool post_sampling_probs;
     std::vector<completion_token_output> probs_output;
     std::vector<std::string>  response_fields;

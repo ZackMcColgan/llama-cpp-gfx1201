@@ -34,6 +34,7 @@
 #include <random>
 #include <utility>
 #include <fstream>
+#include <cmath>
 
 // fix problem with std::min and std::max
 #if defined(_WIN32)
@@ -43,6 +44,10 @@
 #endif
 #include <windows.h>
 #endif
+
+// S9a: in-graph TDR abort-latch trip count from the CUDA backend
+// (defined in ggml-cuda.cu; 0 until the S5 safe-wait kernel wires the latch).
+int64_t ggml_cuda_graph_abort_count(void);
 
 constexpr int HTTP_POLLING_SECONDS = 1;
 
@@ -349,6 +354,8 @@ struct server_slot {
     common_chat_input generated;
     std::string  debug_generated_text;
     llama_tokens generated_tokens;
+    llama_token first_token_id = LLAMA_TOKEN_NULL; // S9a: first token sampled for the current task
+    bool        logits_finite  = true;             // S9a: false if any sampled target logits held NaN/Inf
     size_t n_sent_text = 0; // number of sent text character (i.e. handle partial UTF-8 on streaming)
 
     std::vector<completion_token_output> generated_token_probs;
@@ -478,6 +485,8 @@ struct server_slot {
             spec_ckpt.clear();
         }
         generated_tokens.clear();
+        first_token_id = LLAMA_TOKEN_NULL;
+        logits_finite  = true;
         generated_token_probs.clear();
         json_schema = json();
 
@@ -1075,6 +1084,23 @@ static bool add_mtmd_chunk(const server_slot & slot, const mtmd_input_chunk * ch
 //
 // server_context_impl (private implementation)
 //
+
+// S9a: true when every logit of the target distribution at batch index idx
+// is finite. A single NaN/Inf anywhere in the distribution poisons sampling,
+// so the check covers the full vocabulary, not just the sampled token.
+static bool server_logits_all_finite(llama_context * ctx, const llama_vocab * vocab, int32_t idx) {
+    const float * logits = llama_get_logits_ith(ctx, idx);
+    if (logits == nullptr) {
+        return false;
+    }
+    const int32_t n_vocab = llama_vocab_n_tokens(vocab);
+    for (int32_t i = 0; i < n_vocab; ++i) {
+        if (!std::isfinite(logits[i])) {
+            return false;
+        }
+    }
+    return true;
+}
 
 struct server_context_impl {
     friend struct server_context;
@@ -2731,6 +2757,9 @@ private:
         // remember which tokens were sampled - used for repetition penalties during sampling
         const std::string token_str = result.text_to_send;
         slot.sampled = result.tok;
+        if (slot.first_token_id == LLAMA_TOKEN_NULL) {
+            slot.first_token_id = result.tok;
+        }
 
         slot.generated.append(token_str, result.tok);
         if (slot.task->params.return_tokens) {
@@ -3018,6 +3047,9 @@ private:
         res->prompt          = slot.task->tokens.detokenize(ctx_tgt, true);
         res->response_fields = std::move(slot.task->params.response_fields);
 
+        res->first_token_id        = slot.first_token_id;
+        res->logits_finite         = slot.logits_finite;
+        res->graph_aborts          = ggml_cuda_graph_abort_count();
         res->truncated             = slot.truncated;
         res->n_decoded             = slot.stats.n_gen;
         res->n_prompt_tokens       = slot.task->n_tokens();
@@ -5674,6 +5706,9 @@ private:
             llama_token id;
             {
                 scoped_timer timer(t_sampl, n_sampl);
+                if (!server_logits_all_finite(slot.ctx_tgt, vocab, tok_idx)) {
+                    slot.logits_finite = false;
+                }
                 id = common_sampler_sample(slot.smpl.get(), slot.ctx_tgt, tok_idx);
             }
 
@@ -5750,8 +5785,18 @@ private:
                 } else if (slot.spec_is_replay && slot.use_spec_rejection()) {
                     accepted = server_accept_replay(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft);
                 } else if (use_rejection) {
+                    for (const int32_t idx : spec_i_batch) {
+                        if (!server_logits_all_finite(slot.ctx_tgt, vocab, idx)) {
+                            slot.logits_finite = false;
+                        }
+                    }
                     accepted = common_sampler_sample_and_accept_n_rejection(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft, slot.spec_draft_q);
                 } else {
+                    for (const int32_t idx : spec_i_batch) {
+                        if (!server_logits_all_finite(slot.ctx_tgt, vocab, idx)) {
+                            slot.logits_finite = false;
+                        }
+                    }
                     accepted = common_sampler_sample_and_accept_n(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft);
                 }
 

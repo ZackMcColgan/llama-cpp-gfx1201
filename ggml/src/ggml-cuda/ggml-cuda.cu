@@ -7617,6 +7617,15 @@ void ggml_backend_cuda_profile_decode_end(const ggml_cuda_profile_cycle_info * i
     }
 }
 
+// S9a: in-graph TDR abort-latch trip count (see the S5 safe-wait kernel).
+// The latch does not exist yet; until S5 wires it, nothing increments this
+// counter and the count is always 0.
+static std::atomic<int64_t> g_graph_abort_count{0};
+
+GGML_BACKEND_API int64_t ggml_cuda_graph_abort_count(void) {
+    return g_graph_abort_count.load(std::memory_order_relaxed);
+}
+
 // GGML_CUDA_BF16_SRC1_CACHE=0 disables the per-graph BF16 src1 reuse (bf16_src1_cache in common.cuh).
 
 // GGML_CUDA_BF16_PRODUCER=2 (debug): compare a cached BF16 src1 with the conversion it replaced, element by element.
