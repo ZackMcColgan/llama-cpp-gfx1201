@@ -1,0 +1,18 @@
+{
+  "sessions": {
+    "off1": {
+      "regime": "slow",
+      "prompt_tps_turn1": 58.951201564523515
+    },
+    "off2": {
+      "regime": "slow",
+      "prompt_tps_turn1": 80.39132038860114
+    }
+  },
+  "verdict": "IDENTICAL",
+  "details": [
+    "turn 1: identical bytes",
+    "turn 2: identical bytes",
+    "turn 3: identical bytes"
+  ]
+}

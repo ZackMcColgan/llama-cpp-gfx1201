@@ -1,0 +1,14 @@
+﻿{
+    "work_order":  "S0T4",
+    "step_id":  "s9a",
+    "git_sha":  "7311068aa3b258a6e7a5ba1a16ff7561103d29c8",
+    "pre_vram_mib":  2809,
+    "script":  "C:\\AI\\rdna-spike\\llama.cpp\\scripts\\smoke-s9a.ps1",
+    "args":  "",
+    "exit_code":  null,
+    "elapsed_s":  1630,
+    "verdict":  "RAN",
+    "strata_restarted_healthy":  true,
+    "log":  "C:\\Users\\zackm\\gate-results\\S0T4-s9a-20261202-133657.log",
+    "timestamp":  "20261202-133657"
+}
