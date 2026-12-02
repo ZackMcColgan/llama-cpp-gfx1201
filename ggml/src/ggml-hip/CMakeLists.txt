@@ -79,6 +79,20 @@ list(APPEND GGML_SOURCES_ROCM ${SRCS})
 ggml_cuda_fattn_vec_instances(${CMAKE_CURRENT_SOURCE_DIR}/../ggml-cuda SRCS)
 list(APPEND GGML_SOURCES_ROCM ${SRCS})
 
+# M1 Task 08 (S1): register the MoE cold-ring pinned staging substrate
+# (../ggml-cuda/moe-cold-ring.cu).  It is collected by the ../ggml-cuda/*.cu glob above; fail
+# configure if a future refactor of that glob ever drops it, so the substrate cannot vanish
+# silently from the HIP build (the build this fork ships).
+set(_ggml_hip_cold_ring_found FALSE)
+foreach(_ggml_hip_src IN LISTS GGML_SOURCES_ROCM)
+    if (_ggml_hip_src MATCHES "moe-cold-ring\\.cu$")
+        set(_ggml_hip_cold_ring_found TRUE)
+    endif()
+endforeach()
+if (NOT _ggml_hip_cold_ring_found)
+    message(FATAL_ERROR "moe-cold-ring.cu is not in GGML_SOURCES_ROCM -- the cold-ring substrate would not be built")
+endif()
+
 ggml_add_backend_library(ggml-hip
                          ${GGML_HEADERS_ROCM}
                          ${GGML_SOURCES_ROCM}

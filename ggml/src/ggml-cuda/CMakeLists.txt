@@ -134,6 +134,19 @@ if (CUDAToolkit_FOUND)
     ggml_cuda_fattn_vec_instances(${CMAKE_CURRENT_SOURCE_DIR} SRCS)
     list(APPEND GGML_SOURCES_CUDA ${SRCS})
 
+    # M1 Task 08 (S1): register the MoE cold-ring pinned staging substrate (moe-cold-ring.cu /
+    # moe-cold-ring.cuh).  Both files are collected by the *.cu/*.cuh globs above; fail configure
+    # if a future refactor of those globs ever drops them, so the substrate cannot vanish silently.
+    set(_ggml_cuda_cold_ring_found FALSE)
+    foreach(_ggml_cuda_src IN LISTS GGML_SOURCES_CUDA)
+        if (_ggml_cuda_src MATCHES "moe-cold-ring\\.cu$")
+            set(_ggml_cuda_cold_ring_found TRUE)
+        endif()
+    endforeach()
+    if (NOT _ggml_cuda_cold_ring_found)
+        message(FATAL_ERROR "moe-cold-ring.cu is not in GGML_SOURCES_CUDA -- the cold-ring substrate would not be built")
+    endif()
+
     ggml_add_backend_library(ggml-cuda
                              ${GGML_HEADERS_CUDA}
                              ${GGML_SOURCES_CUDA}

@@ -3,6 +3,7 @@
 #include "moe-expert-cache.h"
 #include "ggml-cuda-moe-cache-hooks.cuh"   // wip/flash-next-prefill: ggml_cuda_device_h2d_gbps()
 #include "gtt-expert-store.cuh"
+#include "moe-cold-ring.cuh"   // M1 Task 08 (S1): cold-ring pinned staging substrate init
 #include "ggml-cuda-vmm.h"
 
 #include "common.cuh"
@@ -15259,6 +15260,12 @@ void moe_cache_init(int device) {
         std::lock_guard<std::mutex> lock(g_mutex);
         ensure_env();
         adapt_refresh_env();
+        // M1 Task 08 (S1): allocate the cold-ring pinned staging substrate when
+        // GGML_MOE_COLD_RING=1 (idempotent; a no-op otherwise, and a hard error inside
+        // moe-cold-ring.cu if the pinned allocation is refused).  Runs on every init call --
+        // before the `g_enabled` early-out below -- because the substrate is independent of
+        // the expert cache's own enable state.
+        moe_cold_ring_init(device);
         if (g_heat_on) {
             if (const char * prof = getenv("MOE_EXPERT_PROFILE"); prof != nullptr && prof[0] != '\0') {
                 strp_profile_load_locked(prof);
