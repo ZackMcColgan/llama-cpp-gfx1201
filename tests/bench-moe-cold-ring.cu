@@ -440,10 +440,14 @@ struct gpu_ctx {
     uint32_t * d_table = nullptr;
     uint32_t * d_seg_crcs = nullptr;
     uint32_t * d_op = nullptr;
-    bench_result * h_result = nullptr;   // pinned host
-    bench_result * d_result = nullptr;   // device pointer for h_result
+    bench_result * h_results = nullptr;  // pinned host, RING_RESULTS entries
+    bench_result * d_results = nullptr;  // device pointer for h_results
     uint8_t * d_staging = nullptr;       // VRAM slot (DMA arm)
-    hipEvent_t ev0 = nullptr, ev1 = nullptr, ev2 = nullptr;
+    static constexpr int RING_RESULTS = 64;
+    static constexpr int EV_POOL = 16;
+    hipEvent_t ev0[EV_POOL] = {};
+    hipEvent_t ev1[EV_POOL] = {};
+    hipEvent_t ev2[EV_POOL] = {};
 };
 
 bool wait_publish(uint8_t * ring, int slot, uint64_t expect_seq, double timeout_s) {
@@ -458,7 +462,7 @@ bool wait_publish(uint8_t * ring, int slot, uint64_t expect_seq, double timeout_
 }
 
 arm_stats run_arm(const char * name, bool dma, uint8_t * ring_host, uint8_t * ring_dev,
-                  int wraps, gpu_ctx * g) {
+                  int wraps, gpu_ctx * g, bool pipeline) {
     arm_stats out;
     const int total_slots = wraps * SLOT_COUNT;
     shared_state st;
@@ -494,8 +498,32 @@ arm_stats run_arm(const char * name, bool dma, uint8_t * ring_host, uint8_t * ri
     const int threads = 128;
     const int blocks = (CRC_SEGMENTS + threads - 1) / threads;
 
+    auto finish_slot = [&](int n, double done_t) {
+        int evi = n % gpu_ctx::EV_POOL;
+        float e_copy = 0, e_kern = 0, e_span = 0;
+        HIP_CHECK(hipEventElapsedTime(&e_span, g->ev0[evi], g->ev2[evi]));
+        if (dma) {
+            HIP_CHECK(hipEventElapsedTime(&e_copy, g->ev0[evi], g->ev1[evi]));
+            HIP_CHECK(hipEventElapsedTime(&e_kern, g->ev1[evi], g->ev2[evi]));
+        } else {
+            HIP_CHECK(hipEventElapsedTime(&e_kern, g->ev0[evi], g->ev2[evi]));
+        }
+        copy_ms[n] = e_copy;
+        kern_ms[n] = e_kern;
+        span_ms[n] = e_span;
+        t_done_rel[n] = done_t;
+        bench_result * res = &g->h_results[n % gpu_ctx::RING_RESULTS];
+        if (res->ok != 1u) {
+            crc_errors++;
+            std::printf("[%s] CRC MISMATCH slot seq %d: computed=%08x expected=%08x\n",
+                        name, n, res->computed_crc, res->expected_crc);
+        }
+        st.consumed_fill[n % SLOT_COUNT].store(n / SLOT_COUNT, std::memory_order_release);
+    };
+
     for (int n = 0; n < total_slots; n++) {
         int slot = n % SLOT_COUNT;
+        int evi = n % gpu_ctx::EV_POOL;
         if (!wait_publish(ring_host, slot, (uint64_t) n + 1, 120.0)) {
             std::fprintf(stderr, "[%s] TIMEOUT waiting for publish of slot seq %d\n", name, n);
             std::exit(2);
@@ -506,45 +534,37 @@ arm_stats run_arm(const char * name, bool dma, uint8_t * ring_host, uint8_t * ri
         const uint8_t * src_payload_dev;
         const slot_header * hdr_dev;
         if (dma) {
-            HIP_CHECK(hipEventRecord(g->ev0, g->stream));
+            HIP_CHECK(hipEventRecord(g->ev0[evi], g->stream));
             HIP_CHECK(hipMemcpyAsync(g->d_staging, ring_host + (uint64_t) slot * SLOT_SIZE,
                                      HEADER_SIZE + PAYLOAD_SIZE, hipMemcpyHostToDevice, g->stream));
-            HIP_CHECK(hipEventRecord(g->ev1, g->stream));
+            HIP_CHECK(hipEventRecord(g->ev1[evi], g->stream));
             src_payload_dev = g->d_staging + HEADER_SIZE;
             hdr_dev = reinterpret_cast<const slot_header *>(g->d_staging);
         } else {
             src_payload_dev = ring_dev + (uint64_t) slot * SLOT_SIZE + HEADER_SIZE;
             hdr_dev = reinterpret_cast<const slot_header *>(ring_dev + (uint64_t) slot * SLOT_SIZE);
-            HIP_CHECK(hipEventRecord(g->ev0, g->stream));
+            HIP_CHECK(hipEventRecord(g->ev0[evi], g->stream));
         }
         crc_segment_kernel<<<blocks, threads, 0, g->stream>>>(
             src_payload_dev, PAYLOAD_SIZE, SEG_SIZE, g->d_seg_crcs, CRC_SEGMENTS, g->d_table);
         crc_combine_kernel<<<1, 1, 0, g->stream>>>(
-            g->d_seg_crcs, CRC_SEGMENTS, PAYLOAD_SIZE, SEG_SIZE, g->d_op, hdr_dev, g->d_result);
-        HIP_CHECK(hipEventRecord(g->ev2, g->stream));
-        HIP_CHECK(hipStreamSynchronize(g->stream));
-        double done_t = ms_between(bench_t0, clock_type::now());
-        t_done_rel[n] = done_t;
-        prev_done = done_t;
+            g->d_seg_crcs, CRC_SEGMENTS, PAYLOAD_SIZE, SEG_SIZE, g->d_op, hdr_dev,
+            g->d_results + (n % gpu_ctx::RING_RESULTS));
+        HIP_CHECK(hipEventRecord(g->ev2[evi], g->stream));
 
-        float e_copy = 0, e_kern = 0, e_span = 0;
-        HIP_CHECK(hipEventElapsedTime(&e_span, g->ev0, g->ev2));
-        if (dma) {
-            HIP_CHECK(hipEventElapsedTime(&e_copy, g->ev0, g->ev1));
-            HIP_CHECK(hipEventElapsedTime(&e_kern, g->ev1, g->ev2));
-        } else {
-            HIP_CHECK(hipEventElapsedTime(&e_kern, g->ev0, g->ev2));
+        if (!pipeline) {
+            HIP_CHECK(hipStreamSynchronize(g->stream));
+            double done_t = ms_between(bench_t0, clock_type::now());
+            finish_slot(n, done_t);
+            prev_done = done_t;
+        } else if (slot == SLOT_COUNT - 1 || n == total_slots - 1) {
+            // Pipelined mode: submit the whole wraparound, sync once.
+            HIP_CHECK(hipStreamSynchronize(g->stream));
+            double done_t = ms_between(bench_t0, clock_type::now());
+            int first = n - (n % SLOT_COUNT);
+            for (int k = first; k <= n; k++) finish_slot(k, done_t);
+            prev_done = done_t;
         }
-        copy_ms[n] = e_copy;
-        kern_ms[n] = e_kern;
-        span_ms[n] = e_span;
-
-        if (g->h_result->ok != 1u) {
-            crc_errors++;
-            std::printf("[%s] CRC MISMATCH slot seq %d: computed=%08x expected=%08x\n",
-                        name, n, g->h_result->computed_crc, g->h_result->expected_crc);
-        }
-        st.consumed_fill[slot].store(n / SLOT_COUNT, std::memory_order_release);
     }
     for (auto & t : producers) t.join();
 
@@ -615,9 +635,10 @@ void print_arm_report(const char * name, const arm_stats & a) {
 int main(int argc, char ** argv) {
     crc_table_init();
     int wraps = 120;
-    bool do_zc = true, do_dma = true;
+    bool do_zc = true, do_dma = true, pipeline = false;
     for (int i = 1; i < argc; i++) {
         if (std::strcmp(argv[i], "--wraps") == 0 && i + 1 < argc) wraps = std::atoi(argv[++i]);
+        else if (std::strcmp(argv[i], "--pipeline") == 0) pipeline = true;
         else if (std::strcmp(argv[i], "--arm") == 0 && i + 1 < argc) {
             const char * a = argv[++i];
             do_zc = std::strcmp(a, "zc") == 0 || std::strcmp(a, "both") == 0;
@@ -627,8 +648,9 @@ int main(int argc, char ** argv) {
     if (wraps < 8) { std::fprintf(stderr, "wraps must be >= 8\n"); return 2; }
 
     std::printf("=== bench-moe-cold-ring (M0 Task 05 / F1) ===\n");
-    std::printf("ring: %d slots x %" PRIu64 " MiB, payload %" PRIu64 " MiB/slot, wraps=%d\n",
-                SLOT_COUNT, SLOT_SIZE >> 20, PAYLOAD_SIZE >> 20, wraps);
+    std::printf("ring: %d slots x %" PRIu64 " MiB, payload %" PRIu64 " MiB/slot, wraps=%d, mode=%s\n",
+                SLOT_COUNT, SLOT_SIZE >> 20, PAYLOAD_SIZE >> 20, wraps,
+                pipeline ? "pipelined (sync per wraparound)" : "per-slot sync");
     char proc[256] = "";
     GetEnvironmentVariableA("PROCESSOR_IDENTIFIER", proc, sizeof(proc));
     char ncpu[16] = "";
@@ -652,20 +674,23 @@ int main(int argc, char ** argv) {
 
     gpu_ctx g;
     HIP_CHECK(hipStreamCreateWithFlags(&g.stream, hipStreamNonBlocking));
-    HIP_CHECK(hipEventCreate(&g.ev0));
-    HIP_CHECK(hipEventCreate(&g.ev1));
-    HIP_CHECK(hipEventCreate(&g.ev2));
+    for (int i = 0; i < gpu_ctx::EV_POOL; i++) {
+        HIP_CHECK(hipEventCreate(&g.ev0[i]));
+        HIP_CHECK(hipEventCreate(&g.ev1[i]));
+        HIP_CHECK(hipEventCreate(&g.ev2[i]));
+    }
     HIP_CHECK(hipMalloc(&g.d_table, sizeof(g_crc_table)));
     HIP_CHECK(hipMemcpy(g.d_table, g_crc_table, sizeof(g_crc_table), hipMemcpyHostToDevice));
     HIP_CHECK(hipMalloc(&g.d_seg_crcs, CRC_SEGMENTS * sizeof(uint32_t)));
     HIP_CHECK(hipMalloc(&g.d_op, GF2_DIM * sizeof(uint32_t)));
     build_op_kernel<<<1, 1, 0, g.stream>>>(g.d_op, SEG_SIZE);
     HIP_CHECK(hipStreamSynchronize(g.stream));
-    HIP_CHECK(hipHostMalloc(&g.h_result, sizeof(bench_result), hipHostMallocDefault));
+    HIP_CHECK(hipHostMalloc(&g.h_results, sizeof(bench_result) * gpu_ctx::RING_RESULTS, hipHostMallocDefault));
+    std::memset(g.h_results, 0, sizeof(bench_result) * gpu_ctx::RING_RESULTS);
     {
         void * tmp = nullptr;
-        HIP_CHECK(hipHostGetDevicePointer(&tmp, g.h_result, 0));
-        g.d_result = reinterpret_cast<bench_result *>(tmp);
+        HIP_CHECK(hipHostGetDevicePointer(&tmp, g.h_results, 0));
+        g.d_results = reinterpret_cast<bench_result *>(tmp);
     }
     HIP_CHECK(hipMalloc(&g.d_staging, SLOT_SIZE));
 
@@ -693,11 +718,11 @@ int main(int argc, char ** argv) {
         // segment size before combining.
         build_op_kernel<<<1, 1, 0, g.stream>>>(g.d_op, vseg_bytes);
         crc_combine_kernel<<<1, 1, 0, g.stream>>>(
-            g.d_seg_crcs, vseg, vbytes, vseg_bytes, g.d_op, d_hdr, g.d_result);
+            g.d_seg_crcs, vseg, vbytes, vseg_bytes, g.d_op, d_hdr, g.d_results);
         HIP_CHECK(hipStreamSynchronize(g.stream));
-        if (g.h_result->ok != 1u) {
+        if (g.h_results[0].ok != 1u) {
             std::printf("[validation] FAIL gpu combined=%08x expected=%08x\n",
-                        g.h_result->computed_crc, g.h_result->expected_crc);
+                        g.h_results[0].computed_crc, g.h_results[0].expected_crc);
             return 4;
         }
         std::printf("[validation] GPU segment+combine CRC matches CPU reference (%08x): PASS\n", ref);
@@ -747,7 +772,7 @@ int main(int argc, char ** argv) {
                     (int) attr_d.type, attr_d.device, (int) attr_d.isManaged);
         std::printf("[zc] NOTE: consumer kernel's only payload source is the mapped host pointer above; "
                     "per-fill-unique payloads + CRC make any silent device-side copy detectable.\n");
-        arm_stats a = run_arm("zc", false, ring, ring_dev, wraps, &g);
+        arm_stats a = run_arm("zc", false, ring, ring_dev, wraps, &g, pipeline);
         print_arm_report("zc", a);
         if (a.crc_errors) any_crc_error = true;
         HIP_CHECK(hipHostFree(ring));
@@ -758,14 +783,14 @@ int main(int argc, char ** argv) {
         uint8_t * ring = nullptr;
         HIP_CHECK(hipHostMalloc(&ring, RING_SIZE, hipHostMallocDefault));
         std::printf("[dma] hipHostMalloc flags=hipHostMallocDefault (0x0) -> success, host_ptr=%p\n", (void *) ring);
-        arm_stats a = run_arm("dma", true, ring, nullptr, wraps, &g);
+        arm_stats a = run_arm("dma", true, ring, nullptr, wraps, &g, pipeline);
         print_arm_report("dma", a);
         if (a.crc_errors) any_crc_error = true;
         HIP_CHECK(hipHostFree(ring));
     }
 
     HIP_CHECK(hipFree(g.d_staging));
-    HIP_CHECK(hipHostFree(g.h_result));
+    HIP_CHECK(hipHostFree(g.h_results));
     HIP_CHECK(hipFree(g.d_op));
     HIP_CHECK(hipFree(g.d_seg_crcs));
     HIP_CHECK(hipFree(g.d_table));
