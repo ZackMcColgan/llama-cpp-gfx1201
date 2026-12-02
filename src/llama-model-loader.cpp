@@ -26,6 +26,39 @@ static const size_t kiB = 1024;
 static const size_t MiB = 1024*kiB;
 static const size_t GiB = 1024*MiB;
 
+// M1 Task 08 (S1): the zero-pool fence.  Phase B confirmed that this loader silently overrode an
+// operator's MOE_HOST_POOL_MIB=0: the `-lme` resolution below passes an explicit budget and then
+// enables the pool unconditionally, so the "0" never took effect.  When MOE_HOST_POOL_MIB=0 is set
+// -- or the cold-ring substrate is selected with GGML_MOE_COLD_RING=1 -- the pinned host expert
+// pool must stay at exactly zero bytes, so EVERY ggml_backend_dev_moe_cache_set_host_pool(..., true)
+// and ggml_backend_dev_moe_cache_set_host_pool_budget call in this file becomes a logged no-op.
+// With neither variable set the fence is inert and the loader's behaviour is unchanged.
+static bool llama_moe_host_pool_fenced(const char * func) {
+    static const bool fenced = []() {
+        if (const char * e = getenv("GGML_MOE_COLD_RING")) {
+            if (atoi(e) != 0) {
+                return true;
+            }
+        }
+        if (const char * e = getenv("MOE_HOST_POOL_MIB")) {
+            if (atoi(e) == 0) {
+                return true;
+            }
+        }
+        return false;
+    }();
+    if (fenced) {
+        static bool logged = false;
+        if (!logged) {
+            logged = true;
+            LLAMA_LOG_INFO("%s: host_pool=DISABLED (0.0 MiB): MOE_HOST_POOL_MIB=0 / GGML_MOE_COLD_RING "
+                           "fence active -- the pinned host expert pool stays at zero bytes and every "
+                           "loader pool-enable/budget call is a no-op\n", func);
+        }
+    }
+    return fenced;
+}
+
 // Host-resident expert weights are always pinned (`ROCm_Host`): the GPU reads the host master in
 // place, which a pageable `CPU_Mapped` master cannot do without XNACK (issue #116).  The pageable
 // `--host-experts mmap` mode and the legacy `LLAMA_MMAP_HOST_EXPERTS=0` were removed for RDNA.
@@ -36,9 +69,12 @@ static void llama_host_experts_mode_apply(llama_host_experts_mode host_experts_m
     }
     if (host_experts_mode == LLAMA_HOST_EXPERTS_MODE_POOL) {
         // issue #130: route through the device API (the pool is global in ggml-cuda, so any device serves;
-        // a backend without the callback is a no-op).
-        for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
-            ggml_backend_dev_moe_cache_set_host_pool(ggml_backend_dev_get(i), true);
+        // a backend without the callback is a no-op).  Task 08 fence: a no-op when MOE_HOST_POOL_MIB=0
+        // or GGML_MOE_COLD_RING=1 (the pool stays at zero bytes).
+        if (!llama_moe_host_pool_fenced(func)) {
+            for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+                ggml_backend_dev_moe_cache_set_host_pool(ggml_backend_dev_get(i), true);
+            }
         }
         LLAMA_LOG_INFO("%s: host_experts_mode=POOL: NO pinned master; the host experts stay in the model "
                        "mapping and every GPU read is served through a bounded pinned pool "
@@ -304,13 +340,18 @@ void llama_model_loader::plan_host_expert_placement(int n_layer_trunk) {
         host_experts_cap_bytes = budget;
         if (host_expert_master_mapped()) {
             host_experts_pool_holes = true;
-            for (size_t i = 0; i < ggml_backend_dev_count(); i++) {
-                ggml_backend_dev_t d = ggml_backend_dev_get(i);
-                // r273: only `-lme N` / `-lme mirror` is the operator's own number.  `auto`'s resolution is
-                // DERIVED (it applied MOE_HOST_LIMIT_FRAC here, but the pool's own ceiling still gets to speak
-                // for it), and an explicit budget is honoured in full.
-                ggml_backend_dev_moe_cache_set_host_pool_budget(d, budget, host_experts_limit_gib > 0 || lme_mirror);
-                ggml_backend_dev_moe_cache_set_host_pool(d, true);
+            // Task 08 fence: BOTH calls are no-ops when MOE_HOST_POOL_MIB=0 or GGML_MOE_COLD_RING=1.
+            // This budget call is the Phase B override site: passing an explicit budget and enabling
+            // the pool here is what silently resurrected the pool after the operator set it to 0.
+            if (!llama_moe_host_pool_fenced(__func__)) {
+                for (size_t i = 0; i < ggml_backend_dev_count(); i++) {
+                    ggml_backend_dev_t d = ggml_backend_dev_get(i);
+                    // r273: only `-lme N` / `-lme mirror` is the operator's own number.  `auto`'s resolution is
+                    // DERIVED (it applied MOE_HOST_LIMIT_FRAC here, but the pool's own ceiling still gets to speak
+                    // for it), and an explicit budget is honoured in full.
+                    ggml_backend_dev_moe_cache_set_host_pool_budget(d, budget, host_experts_limit_gib > 0 || lme_mirror);
+                    ggml_backend_dev_moe_cache_set_host_pool(d, true);
+                }
             }
         }
         // THE REQUEST, not the layout.  The loader runs before a single pool exists, so it cannot know what
@@ -382,8 +423,11 @@ void llama_model_loader::plan_host_expert_placement(int n_layer_trunk) {
         }
         if (host_expert_master_mapped()) {
             host_experts_pool_holes = true;
-            for (size_t i = 0; i < ggml_backend_dev_count(); i++) {
-                ggml_backend_dev_moe_cache_set_host_pool(ggml_backend_dev_get(i), true);
+            // Task 08 fence: a no-op when MOE_HOST_POOL_MIB=0 or GGML_MOE_COLD_RING=1.
+            if (!llama_moe_host_pool_fenced(__func__)) {
+                for (size_t i = 0; i < ggml_backend_dev_count(); i++) {
+                    ggml_backend_dev_moe_cache_set_host_pool(ggml_backend_dev_get(i), true);
+                }
             }
         }
         LLAMA_LOG_INFO("%s: host experts: %s\n", __func__, host_experts_policy.c_str());
@@ -445,8 +489,13 @@ void llama_model_loader::plan_host_expert_placement(int n_layer_trunk) {
         // same RAM spent per EXPERT (a pool) instead of per TENSOR (a pinned master)".
         host_experts_pool_holes = getenv("MOE_HOST_POOL") != nullptr || getenv("MOE_HOST_POOL_MIB") != nullptr;
         if (host_experts_pool_holes) {
-            for (size_t i = 0; i < ggml_backend_dev_count(); i++) {
-                ggml_backend_dev_moe_cache_set_host_pool(ggml_backend_dev_get(i), true);
+            // Task 08 fence: a no-op when MOE_HOST_POOL_MIB=0 or GGML_MOE_COLD_RING=1.  Note the
+            // getenv above keys on PRESENCE, so MOE_HOST_POOL_MIB=0 lands here -- without the fence
+            // this site alone would re-enable the pool the operator just disabled.
+            if (!llama_moe_host_pool_fenced(__func__)) {
+                for (size_t i = 0; i < ggml_backend_dev_count(); i++) {
+                    ggml_backend_dev_moe_cache_set_host_pool(ggml_backend_dev_get(i), true);
+                }
             }
         }
     }
