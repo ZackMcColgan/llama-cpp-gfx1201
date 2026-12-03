@@ -7651,10 +7651,18 @@ static bool moe_win32_query_dxgi_vram(uint64_t * out_budget_bytes, uint64_t * ou
 // when every sibling's geometry and prior data are final, which is what makes the result
 // layer-uniform.  Caller holds `g_mutex`.
 static void static_seed_sweep_locked() {
+    // M1 Task 09b step 3 (bisection): the sweep's pass-end seed fills are DISABLED on this
+    // build -- both placement legs below are skipped, so the lock engages over the cleared,
+    // empty tables and the frozen arena serves every expert cold.  Finite logits on this
+    // build indict the sweep's fills; NaN over an empty arena indicts the lock machinery.
+    GGML_LOG_WARN("%s: static seed sweep fills DISABLED (Task 09b step 3): arena locks empty, all experts served cold\n",
+                  __func__);
     g_static_seed_sweep = true;
     for (table_t & t : g_tables) {
-        apply_heat_seed_locked(t);
-        apply_prefill_seed_locked(t);
+        if (false) {   // Task 09b step 3: placement legs disabled, see the note above
+            apply_heat_seed_locked(t);
+            apply_prefill_seed_locked(t);
+        }
         // NOTE: no `pool_rerank_from_heat_locked` here.  Sizing already laid the pool out
         // (per table, in `alloc_table_locked`); re-running the re-rank at lock time -- after
         // the graphs and tables recorded the sizing-time geometry -- invalidates the pool
