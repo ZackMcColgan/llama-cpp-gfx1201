@@ -7682,6 +7682,37 @@ static void static_try_lock_locked() {
     if (g_static_turns_done < 1) {
         return;   // Task 09b: the freeze waits for the first full turn
     }
+    // M1 Task 09b: turn 1 ran dynamic, so the tables hold its demand-filled layout, and the
+    // sweep's legs are preconditioned on the empty tables Task 09's startup engagement gave
+    // them (the heat leg refuses any table with a resident; the tally leg's top-up arithmetic
+    // keys on the resident count being the heat prefix length).  Over turn 1's layout the
+    // sweep placed almost nothing and froze a non-uniform state (measured on the deferred
+    // build without this normalization: triplet_mismatch=635 and a frozen hit rate of 0.17
+    // against the seed layout's 0.72).  Restore the preconditions at engagement: drain any
+    // in-flight adaptation copy, drop its pending swaps unpublished, and clear the residency
+    // bookkeeping (the same fields the stand-down reset clears).  The arena geometry, the
+    // pool layout and the sizing are untouched; the sweep below re-places the unified seed
+    // set over empty tables exactly as it did at Task 09's engagement.
+    for (table_t & t : g_tables) {
+        if (t.adapt_in_flight && t.adapt_ev != nullptr) {
+            device_guard dg(t.device);
+            (void) cudaEventSynchronize(t.adapt_ev);
+            (void) cudaGetLastError();
+        }
+        t.adapt_pending.clear();
+        std::fill(t.adapt_slot_busy.begin(), t.adapt_slot_busy.end(), (uint8_t) 0);
+        t.adapt_in_flight = false;
+        t.adapt_queued    = false;
+        if (t.identity || t.slots <= 0) {
+            continue;
+        }
+        t.expert_slot.clear();
+        t.slot_expert.assign((size_t) t.slots, -1);
+        t.slot_prov.assign((size_t) t.slots, 0);
+        t.slot_land.assign((size_t) t.slots, 0);
+        t.slot_dirty = true;
+    }
+    g_write_seq++;   // the staging snapshots (`prs`/`gprs`) rebuild from the cleared map
     static_seed_sweep_locked();
     g_arena_locked = true;
     int64_t arena_b = 0;
