@@ -64,11 +64,76 @@ gate line) — but it runs with very thin available-RAM headroom
 
 ## Arm B — zero-pool (MOE_HOST_POOL_MIB=0)
 
-_(pending — appended when the arm completes)_
+Gate `M0T6-f2-armB-20261202-191440`: verdict RAN, elapsed 919 s,
+pre_vram 2829 MiB, Strata restarted healthy. Gate `git_sha` =
+`42b9398d2` (the Arm A records commit — HEAD advanced between arms
+because Arm A was banked first, per spec; the code under test is
+unchanged, still `cdd58bc42`). 20/20 turns completed.
+
+- **Fence verified in the startup log:**
+  `host_pool=DISABLED (0.0 MiB): MOE_HOST_POOL_MIB=0 / GGML_MOE_COLD_RING
+  fence active`. Session env record: `MOE_HOST_POOL_MIB="0"`,
+  `GGML_MOE_COLD_RING` unset (null) — no ring for this arm, per spec.
+  No `cold_ring=` line in the log.
+- Preflight line: arena 4285.0 MiB < floor 4428.0 MiB → cache disabled.
+  **Symmetric with Arm A** (same free-VRAM shortfall band, 8893.0 vs
+  8908.4 MiB) — no arm asymmetry to flag.
+- Turn 1 prompt pass: 50,384 tokens at **80.70 tok/s** (624.3 s).
+- Turns 2–20: tg 7.82–8.75 tok/s, all 108 tokens, EOS, byte-identical
+  SHA-256 on every turn (same single hash as Arm A).
+- **Steady state (turns 5–20, 102 counter samples):**
+  - Disk Read Bytes/sec: **mean 0.996 MB/s**, p50 0.033 MB/s,
+    p95 1.17 MB/s, max single sample 79.1 MB/s (one-sample burst;
+    total steady-window read volume ≈ 205 MB against a 24.6 GiB
+    working set).
+  - Page Reads/sec: mean 50.8 (spike-driven; p50 0.99, p95 85.2).
+  - Available RAM: mean 2.88 GiB, min **0.22 GiB**, max 6.81 GiB.
+  - Standby Cache Normal Priority: mean 0.066 GiB.
+- Profiler (4,568 cycles): `host_update_fill_ms` sum 0.0 / max 0.0;
+  `host_update_ms` sum 15.2 ms (cache disabled — see preflight note).
 
 ## Gate / kill evaluation
 
-_(pending Arm B)_
+**Primary gate — Arm B steady-state Disk Read Bytes/sec < 50 MB/s:
+PASS.** Mean 0.996 MB/s is ~50× under the line; p95 is 1.17 MB/s. The
+cold expert working set is NOT being paged in from SSD in steady state
+under zero-pool. Total disk traffic across the whole steady window
+(≈205 MB) is noise against the 24.6 GiB resident set.
+
+**Kill criterion — sustained > 200 MB/s, or hard-fault cold latency
+> 60 ms/cycle: NOT TRIPPED.** No sample run sustains anywhere near
+200 MB/s (the largest single 1 Hz sample is 79.1 MB/s, isolated), and
+with the expert cache preflight-disabled there is no cache fill path
+whose latency could blow the 60 ms/cycle bound (`host_update_fill_ms`
+= 0.0 in both arms; tg in Arm B matches Arm A's band, 7.8–8.8 tok/s).
+
+**Headroom clause — "Arm B leaves ≥ 4 GiB OS headroom": NOT MET on a
+strict Available Bytes reading, in EITHER arm.** Arm B available RAM:
+mean 2.88 GiB, min 0.22 GiB. Arm A (stock) is the same picture
+(mean 3.32 GiB, min 0.36 GiB) — zero-pool did not make headroom worse.
+The binding consumer is the **24.6 GiB committed pageable host-expert
+master** (identical in both arms; the fence only removes the *pinned*
+pool, which preflight-era runs never got to allocate anyway), plus the
+rest of the 32 GB system's working sets. So: the residency premise —
+the thing F2 exists to falsify — **survives**; the 4 GiB headroom
+figure does not, and the shortfall is structural (pageable master size
+vs 32 GB), not a zero-pool regression. Any future gate that needs a
+hard 4 GiB free-RAM floor must first shrink the pageable master or
+accept the ~2.9–3.3 GiB mean / sub-0.5 GiB min band measured here.
+
+**Contrast note (Arm A):** stock pages no more than zero-pool does
+(0.21 vs 1.00 MB/s mean — both trivially low; Arm B's slightly higher
+mean is spike samples, its p50 is comparable). The prediction that the
+stock pinned pool would force visibly worse steady-state paging is NOT
+borne out in this configuration — because preflight disables the cache
+in both arms, the pinned pool never actually pins in either. F2's
+result is therefore a verdict about the *pageable-master + page-cache*
+regime that both arms actually ran, and it should be re-examined if
+the preflight arena floor is ever fixed and the cache (and, in stock,
+the 15.5 GiB pinned pool) actually engages.
+
+**F2 VERDICT: PASS with the headroom qualification above. The
+zero-pool page-cache premise is NOT falsified.**
 
 ## Banked evidence (this directory)
 
@@ -76,4 +141,7 @@ _(pending Arm B)_
   `f2-armA-server.err`, `f2-armA-session.json`, `f2-armA-analysis.json`,
   `f2-armA-counterloop.ps1` (generated capture loop)
 - `gate-results/M0T6-f2-armA-*.json` + `.log.out`
-- Arm B files join with the `f2-armB-` prefix.
+- `f2-armB-turns.jsonl`, `f2-armB-counters.csv`, `f2-armB-prof.jsonl`,
+  `f2-armB-server.err`, `f2-armB-session.json`, `f2-armB-analysis.json`,
+  `f2-armB-counterloop.ps1`
+- `gate-results/M0T6-f2-armB-*.json` + `.log.out`

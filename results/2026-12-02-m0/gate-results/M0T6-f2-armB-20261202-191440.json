@@ -1,0 +1,14 @@
+﻿{
+    "work_order":  "M0T6",
+    "step_id":  "f2-armB",
+    "git_sha":  "42b9398d29bbb697e3c277c84cf1d88cc6e4064b",
+    "pre_vram_mib":  2829,
+    "script":  "C:\\AI\\rdna-spike\\llama.cpp\\scripts\\smoke-f2.ps1",
+    "args":  "-Arm B",
+    "exit_code":  null,
+    "elapsed_s":  919,
+    "verdict":  "RAN",
+    "strata_restarted_healthy":  true,
+    "log":  "C:\\Users\\zackm\\gate-results\\M0T6-f2-armB-20261202-191440.log",
+    "timestamp":  "20261202-191440"
+}

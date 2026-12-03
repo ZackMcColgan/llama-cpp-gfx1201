@@ -1,0 +1,24 @@
+F2 arm=B MOE_HOST_POOL_MIB=[0] GGML_MOE_COLD_RING=[]
+counter capture pid=37596 csv=C:\AI\rdna-spike\llama.cpp\results\2026-12-02-m0\f2-armB-counters.csv
+server healthy pid=35808
+armB turn 1: tg=4.14 pp=80.7 pred_n=108 elapsed=650.3s prof_lines=2->255
+armB turn 2: tg=7.82 pp=9.5 pred_n=108 elapsed=14.3s prof_lines=255->482
+armB turn 3: tg=8.45 pp=14.9 pred_n=108 elapsed=13.0s prof_lines=482->709
+armB turn 4: tg=8.64 pp=15.3 pred_n=108 elapsed=12.7s prof_lines=709->936
+armB turn 5: tg=8.49 pp=16.4 pred_n=108 elapsed=12.9s prof_lines=936->1163
+armB turn 6: tg=8.66 pp=15.9 pred_n=108 elapsed=12.7s prof_lines=1163->1390
+armB turn 7: tg=8.36 pp=16.6 pred_n=108 elapsed=13.1s prof_lines=1390->1617
+armB turn 8: tg=8.69 pp=16.1 pred_n=108 elapsed=12.6s prof_lines=1617->1844
+armB turn 9: tg=8.58 pp=15.8 pred_n=108 elapsed=12.8s prof_lines=1844->2071
+armB turn 10: tg=8.72 pp=15.9 pred_n=108 elapsed=12.6s prof_lines=2071->2298
+armB turn 11: tg=8.53 pp=15.7 pred_n=108 elapsed=12.9s prof_lines=2298->2525
+armB turn 12: tg=8.69 pp=16.0 pred_n=108 elapsed=12.7s prof_lines=2525->2752
+armB turn 13: tg=8.59 pp=16.0 pred_n=108 elapsed=12.8s prof_lines=2752->2979
+armB turn 14: tg=8.68 pp=16.4 pred_n=108 elapsed=12.7s prof_lines=2979->3206
+armB turn 15: tg=8.53 pp=16.1 pred_n=108 elapsed=12.9s prof_lines=3206->3433
+armB turn 16: tg=8.70 pp=15.5 pred_n=108 elapsed=12.6s prof_lines=3433->3660
+armB turn 17: tg=8.28 pp=10.0 pred_n=108 elapsed=13.4s prof_lines=3660->3887
+armB turn 18: tg=8.75 pp=15.5 pred_n=108 elapsed=12.6s prof_lines=3887->4114
+armB turn 19: tg=8.46 pp=15.8 pred_n=108 elapsed=13.0s prof_lines=4114->4341
+armB turn 20: tg=8.71 pp=15.0 pred_n=108 elapsed=12.6s prof_lines=4341->4568
+F2 arm=B done; counters stopped
