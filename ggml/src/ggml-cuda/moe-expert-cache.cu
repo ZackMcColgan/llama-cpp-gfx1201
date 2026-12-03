@@ -5953,8 +5953,18 @@ static uint64_t slot_map_hash_locked() {
     return h;
 }
 
+struct triplet_mismatch_rec {
+    int         layer;
+    std::string role;
+    int         expert;
+    int         ref_slot;
+    int         slot;
+};
+static std::vector<triplet_mismatch_rec> g_triplet_mismatch_recs;
+
 static int64_t triplet_mismatch_locked() {
     int64_t bad = 0;
+    g_triplet_mismatch_recs.clear();
     for (const table_t & t : g_tables) {
         const table_t * ref = nullptr;
         for (const table_t & s : g_tables) {
@@ -5973,6 +5983,9 @@ static int64_t triplet_mismatch_locked() {
             const int  sb = b == ref->expert_slot.end() ? -1 : b->second;
             if (sa != sb) {
                 bad++;
+                if (g_triplet_mismatch_recs.size() < 64) {
+                    g_triplet_mismatch_recs.push_back({ t.layer, t.role, e, sb, sa });
+                }
             }
         }
     }
@@ -8329,10 +8342,38 @@ void alloc_all_locked() {
                 arena_b += (int64_t) t.slots * (int64_t) t.expert_bytes;
             }
         }
+        const int64_t tm = triplet_mismatch_locked();
         GGML_LOG_WARN("%s: static arena LOCKED: %zu tables, %.1f MiB resident, slot-map hash %016llx, "
                       "triplet_mismatch=%lld at lock time\n",
                       __func__, g_tables.size(), (double) arena_b / (1024.0 * 1024.0),
-                      (unsigned long long) slot_map_hash_locked(), (long long) triplet_mismatch_locked());
+                      (unsigned long long) slot_map_hash_locked(), (long long) tm);
+        if (tm > 0) {
+            // Diagnose the seed divergence in the log: which (layer, role, expert) disagrees with
+            // its layer's first table, and whether any sibling group is not a triplet at all.
+            for (const auto & r : g_triplet_mismatch_recs) {
+                GGML_LOG_WARN("%s: triplet mismatch: layer=%d role=%s expert=%d ref_slot=%d slot=%d\n",
+                              __func__, r.layer, r.role.c_str(), r.expert, r.ref_slot, r.slot);
+            }
+            for (const table_t & t : g_tables) {
+                int n_grp = 0;
+                for (const table_t & s : g_tables) {
+                    if (s.device == t.device && s.layer == t.layer && s.n_experts == t.n_experts) {
+                        n_grp++;
+                    }
+                }
+                bool first_of_group = true;
+                for (const table_t & s : g_tables) {
+                    if (s.device == t.device && s.layer == t.layer && s.n_experts == t.n_experts) {
+                        first_of_group = &s == &t;
+                        break;
+                    }
+                }
+                if (first_of_group && n_grp != 3) {
+                    GGML_LOG_WARN("%s: triplet group layer=%d n_experts=%d has %d tables (expected 3)\n",
+                                  __func__, t.layer, t.n_experts, n_grp);
+                }
+            }
+        }
     }
 }
 
