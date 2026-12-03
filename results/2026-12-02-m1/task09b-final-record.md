@@ -11,7 +11,7 @@ structural invariant of the static arena held.
 |------|--------|--------|--------|
 | 1 | Freeze engages after the first full turn, not at the startup probe | `e5ac9e4c1` | FAIL — defect not cleared. Turn 1 (unlocked) generates cleanly; corruption begins with the first locked decode turn. |
 | 1b | Restore empty-table preconditions at S2 lock engagement | `ada5679f3` | FAIL — defect not cleared; same failure pattern as step 1. |
-| 3 | Disable the S2 seed sweep fills | `cded3f671` | FAIL — worse. Turn 1 itself became degenerate (1 token, empty-string output hash; run stopped there, evidence `t09b-static3-*`). The sweep fills ARE the seeding mechanism; removing them removes the seed. Step 3 was a bisection probe only and has been reverted (`f43799814`); the branch tip's code is the step 1+1b state. |
+| 3 | Disable the S2 seed sweep fills | `cded3f671` | FAIL — worse. Turn 1 itself became degenerate (1 token, empty-string output hash, evidence `t09b-static3-*`). The run in fact continued past turn 1 (turns 2–4, all limit-stopped at 128 tokens) and was still in progress when this closing bank stopped the leftover smoke server; the turns log is banked complete through turn 4. The sweep fills ARE the seeding mechanism; removing them removes the seed. Step 3 was a bisection probe only and has been reverted (`f43799814`); the branch tip's code is the step 1+1b state. |
 
 ## Decisive diagnostic
 
@@ -71,6 +71,15 @@ does not exist yet.
   path so generation stays correct under the freeze.
 
 No recommendation is recorded here; the ruling belongs to the driver/owner.
+
+## Closing bank notes
+
+- The static3 smoke server was still running (and its client still taking
+  turns) when this closing bank began; the first evidence commit therefore
+  captured a 0-byte `t09b-static3-server.err` and a partial
+  `t09b-static3-prof.jsonl` because both files were locked open. The server
+  was stopped during the bank, and the complete final logs were committed in
+  the two follow-up evidence commits on top of this record's commit.
 
 ## Evidence banked with this record
 
