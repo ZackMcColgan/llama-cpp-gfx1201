@@ -8333,6 +8333,16 @@ bool moe_cache_preflight(int device, size_t host_expert_bytes, size_t aux_reserv
     if (g_preflight_done && aux_reserve_bytes <= g_preflight_aux && g_enabled) {
         return g_enabled;   // latch while the cache is on: the call with the largest aux so far decides
     }
+    // M1 Task 09 (S2 preflight repair): an earlier call of this function may have DECLINED the cache
+    // (`g_enabled` cleared on the floor path below).  That decline is what this re-run exists to
+    // re-judge, so remember it: the pass at the bottom must then restore `g_enabled`, or the
+    // pessimistic load-time call (the flat 3584 MiB draft reserve, which charges the draft's weights
+    // a second time -- they are already resident in the free-VRAM reading) latches the cache off for
+    // the whole run even when the derived draft-context reserve (1017 MiB for the windowed MTP
+    // draft) clears the floor with GiBs to spare.  Measured on the 16 GiB card: call #1 projected
+    // 4293.3 MiB < 4428.0 MiB floor and declined; the re-run projects 6860.3 MiB and passed, but the
+    // cache stayed off because nothing set `g_enabled` back.
+    const bool was_declined = g_preflight_done && !g_enabled;
     g_preflight_done = true;
     g_preflight_aux = std::max(g_preflight_aux, aux_reserve_bytes);
     size_t free_b = 0, total_b = 0;
@@ -8366,6 +8376,18 @@ bool moe_cache_preflight(int device, size_t host_expert_bytes, size_t aux_reserv
                   __func__, device, (double) avail / (1024 * 1024), (double) free_b / (1024 * 1024),
                   (double) g_reserve_mib, (double) aux_reserve_bytes / (1024 * 1024),
                   (double) floor_b / (1024 * 1024), (double) host_expert_bytes / (1024 * 1024));
+    if (was_declined) {
+        // The better-informed call overturns the load-time decline (see `was_declined` above).  WARN,
+        // not INFO: llama-server demotes llama/ggml INFO to trace, and a cache that silently came
+        // back would be as invisible as the stuck decline was.
+        g_enabled = true;
+        GGML_LOG_WARN("%s: auto cache preflight: device %d projected arena %.1f MiB (free %.1f - reserve %.1f - "
+                      "aux %.1f) >= floor %.1f MiB (host experts %.1f MiB); the earlier decline is overturned "
+                      "by the derived draft reserve and the MoE expert cache is ON\n",
+                      __func__, device, (double) avail / (1024 * 1024), (double) free_b / (1024 * 1024),
+                      (double) g_reserve_mib, (double) aux_reserve_bytes / (1024 * 1024),
+                      (double) floor_b / (1024 * 1024), (double) host_expert_bytes / (1024 * 1024));
+    }
     return true;
 }
 
