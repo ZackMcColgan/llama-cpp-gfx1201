@@ -1,0 +1,353 @@
+{
+  "arm": "A",
+  "session": {
+    "arm": "A",
+    "ts_start": "2026-12-02T18:53:30.9041701-06:00",
+    "moe_host_pool_mib": null,
+    "ggml_moe_cold_ring": null,
+    "ggml_cuda_profile": "2",
+    "server_exe": "C:\\AI\\rdna-spike\\build\\bin\\llama-server.exe",
+    "turns_planned": 20
+  },
+  "turns_completed": 20,
+  "turn1_prompt": {
+    "prompt_n": 50384,
+    "prompt_per_second": 79.20030404214528,
+    "prompt_ms": 636159.174
+  },
+  "steady_tg_turns5_20": [
+    8.732891693861054,
+    8.611276361772758,
+    8.717850989439423,
+    8.533543965655914,
+    8.769979981496162,
+    8.572042004608074,
+    8.695081216934312,
+    8.505444040616915,
+    7.6780588489484725,
+    8.48182270089296,
+    8.671490392555938,
+    8.539865047784934,
+    8.533336395764339,
+    8.57528046376399,
+    8.603412821095247,
+    8.644871195862807
+  ],
+  "preflight_lines": [
+    "0.06.026.905 W moe_cache_preflight: auto arena on device 0 would be 4293.3 MiB (free 8901.3 - reserve 1024.0 - aux 3584.0) < floor 4428.0 MiB (host experts 24600.0 MiB); disabling the MoE expert cache for this run -- a starved arena is slower than the CPU expert path.  Set MOE_EXPERT_CACHE_MIB=0 to silence, or free VRAM / lower MOE_EXPERT_CACHE_RESERVE_MIB=1024."
+  ],
+  "preflight_disabled_cache": true,
+  "pool_lines": [
+    "0.06.020.786 W report_host_expert_placement: host experts: pinned 0.0 MiB of 24600.0 MiB (cap 15713.3 MiB), pageable 24600.0 MiB, 144/144 pool sources registered; auto -> a pinned per-EXPERT pool of 15713.3 MiB of 24600.0 MiB: the arena's complement, plus mirrored residents while capacity lasts"
+  ],
+  "host_pool_disabled_line": false,
+  "ring_lines": [],
+  "steady_state": {
+    "window": [
+      "2026-12-02T19:05:29.222510-06:00",
+      "2026-12-02T19:08:56.059708-06:00"
+    ],
+    "disk_read_bytes_sec": {
+      "n": 102,
+      "mean": 205726.1596519739,
+      "p50": 16385.4189772834,
+      "p95": 226224.333081245,
+      "max": 14169197.1810093,
+      "min": 0.0
+    },
+    "disk_read_mb_sec_mean": 0.20572615965197388,
+    "page_reads_sec": {
+      "n": 102,
+      "mean": 4.493596433001897,
+      "p50": 0.98953497496526,
+      "p95": 12.0053856159873,
+      "max": 233.953525878744,
+      "min": 0.0
+    },
+    "standby_normal_gib": {
+      "n": 102,
+      "mean": 0.15451681847665824,
+      "p50": 0.07038116455078125,
+      "p95": 0.2684440612792969,
+      "max": 0.26966094970703125,
+      "min": 0.0586700439453125
+    },
+    "available_gib": {
+      "n": 102,
+      "mean": 3.320651222677792,
+      "p50": 2.4350624084472656,
+      "p95": 7.326511383056641,
+      "max": 7.925479888916016,
+      "min": 0.3615226745605469
+    },
+    "headroom_min_gib": 0.3615226745605469
+  },
+  "profiler_session": {
+    "cycles_total": 4568,
+    "host_update_fill_ms_sum": 0.0,
+    "host_update_ms_sum": 16.224,
+    "host_update_fill_ms_max": 0.0
+  },
+  "per_turn": [
+    {
+      "turn": 1,
+      "tg": 4.096515591893478,
+      "prompt_n": 50384,
+      "prompt_per_second": 79.20030404214528,
+      "predicted_n": 108,
+      "stop_type": "eos",
+      "elapsed_s": 662.418,
+      "cycles": 253,
+      "host_update_fill_ms_sum": 0.0,
+      "host_update_ms_sum": 1.06,
+      "host_update_fill_ms_max": 0.0
+    },
+    {
+      "turn": 2,
+      "tg": 7.738937153176276,
+      "prompt_n": 4,
+      "prompt_per_second": 9.622508972989618,
+      "predicted_n": 108,
+      "stop_type": "eos",
+      "elapsed_s": 14.432,
+      "cycles": 227,
+      "host_update_fill_ms_sum": 0.0,
+      "host_update_ms_sum": 0.826,
+      "host_update_fill_ms_max": 0.0
+    },
+    {
+      "turn": 3,
+      "tg": 8.692190132154597,
+      "prompt_n": 4,
+      "prompt_per_second": 15.156107911488329,
+      "predicted_n": 108,
+      "stop_type": "eos",
+      "elapsed_s": 12.671,
+      "cycles": 227,
+      "host_update_fill_ms_sum": 0.0,
+      "host_update_ms_sum": 0.891,
+      "host_update_fill_ms_max": 0.0
+    },
+    {
+      "turn": 4,
+      "tg": 8.520832120574712,
+      "prompt_n": 4,
+      "prompt_per_second": 15.97208080275678,
+      "predicted_n": 108,
+      "stop_type": "eos",
+      "elapsed_s": 12.908,
+      "cycles": 227,
+      "host_update_fill_ms_sum": 0.0,
+      "host_update_ms_sum": 0.77,
+      "host_update_fill_ms_max": 0.0
+    },
+    {
+      "turn": 5,
+      "tg": 8.732891693861054,
+      "prompt_n": 4,
+      "prompt_per_second": 15.660051599870021,
+      "predicted_n": 108,
+      "stop_type": "eos",
+      "elapsed_s": 12.623,
+      "cycles": 227,
+      "host_update_fill_ms_sum": 0.0,
+      "host_update_ms_sum": 0.813,
+      "host_update_fill_ms_max": 0.0
+    },
+    {
+      "turn": 6,
+      "tg": 8.611276361772758,
+      "prompt_n": 4,
+      "prompt_per_second": 15.49726860640812,
+      "predicted_n": 108,
+      "stop_type": "eos",
+      "elapsed_s": 12.776,
+      "cycles": 227,
+      "host_update_fill_ms_sum": 0.0,
+      "host_update_ms_sum": 0.696,
+      "host_update_fill_ms_max": 0.0
+    },
+    {
+      "turn": 7,
+      "tg": 8.717850989439423,
+      "prompt_n": 4,
+      "prompt_per_second": 15.780213190680206,
+      "predicted_n": 108,
+      "stop_type": "eos",
+      "elapsed_s": 12.623,
+      "cycles": 227,
+      "host_update_fill_ms_sum": 0.0,
+      "host_update_ms_sum": 0.843,
+      "host_update_fill_ms_max": 0.0
+    },
+    {
+      "turn": 8,
+      "tg": 8.533543965655914,
+      "prompt_n": 4,
+      "prompt_per_second": 15.421508377734426,
+      "predicted_n": 108,
+      "stop_type": "eos",
+      "elapsed_s": 12.897,
+      "cycles": 227,
+      "host_update_fill_ms_sum": 0.0,
+      "host_update_ms_sum": 0.661,
+      "host_update_fill_ms_max": 0.0
+    },
+    {
+      "turn": 9,
+      "tg": 8.769979981496162,
+      "prompt_n": 4,
+      "prompt_per_second": 16.233436821493072,
+      "predicted_n": 108,
+      "stop_type": "eos",
+      "elapsed_s": 12.54,
+      "cycles": 227,
+      "host_update_fill_ms_sum": 0.0,
+      "host_update_ms_sum": 0.838,
+      "host_update_fill_ms_max": 0.0
+    },
+    {
+      "turn": 10,
+      "tg": 8.572042004608074,
+      "prompt_n": 4,
+      "prompt_per_second": 16.135408346846738,
+      "predicted_n": 108,
+      "stop_type": "eos",
+      "elapsed_s": 12.823,
+      "cycles": 227,
+      "host_update_fill_ms_sum": 0.0,
+      "host_update_ms_sum": 0.741,
+      "host_update_fill_ms_max": 0.0
+    },
+    {
+      "turn": 11,
+      "tg": 8.695081216934312,
+      "prompt_n": 4,
+      "prompt_per_second": 16.126301190927343,
+      "predicted_n": 108,
+      "stop_type": "eos",
+      "elapsed_s": 12.654,
+      "cycles": 227,
+      "host_update_fill_ms_sum": 0.0,
+      "host_update_ms_sum": 0.855,
+      "host_update_fill_ms_max": 0.0
+    },
+    {
+      "turn": 12,
+      "tg": 8.505444040616915,
+      "prompt_n": 4,
+      "prompt_per_second": 16.063934459147408,
+      "predicted_n": 108,
+      "stop_type": "eos",
+      "elapsed_s": 12.922,
+      "cycles": 227,
+      "host_update_fill_ms_sum": 0.0,
+      "host_update_ms_sum": 0.827,
+      "host_update_fill_ms_max": 0.0
+    },
+    {
+      "turn": 13,
+      "tg": 7.6780588489484725,
+      "prompt_n": 4,
+      "prompt_per_second": 15.821658268003068,
+      "predicted_n": 108,
+      "stop_type": "eos",
+      "elapsed_s": 14.284,
+      "cycles": 227,
+      "host_update_fill_ms_sum": 0.0,
+      "host_update_ms_sum": 0.817,
+      "host_update_fill_ms_max": 0.0
+    },
+    {
+      "turn": 14,
+      "tg": 8.48182270089296,
+      "prompt_n": 4,
+      "prompt_per_second": 15.715178111899926,
+      "predicted_n": 108,
+      "stop_type": "eos",
+      "elapsed_s": 12.963,
+      "cycles": 227,
+      "host_update_fill_ms_sum": 0.0,
+      "host_update_ms_sum": 0.776,
+      "host_update_fill_ms_max": 0.0
+    },
+    {
+      "turn": 15,
+      "tg": 8.671490392555938,
+      "prompt_n": 4,
+      "prompt_per_second": 15.44938395581476,
+      "predicted_n": 108,
+      "stop_type": "eos",
+      "elapsed_s": 12.691,
+      "cycles": 227,
+      "host_update_fill_ms_sum": 0.0,
+      "host_update_ms_sum": 0.824,
+      "host_update_fill_ms_max": 0.0
+    },
+    {
+      "turn": 16,
+      "tg": 8.539865047784934,
+      "prompt_n": 4,
+      "prompt_per_second": 16.067547971672912,
+      "predicted_n": 108,
+      "stop_type": "eos",
+      "elapsed_s": 12.872,
+      "cycles": 227,
+      "host_update_fill_ms_sum": 0.0,
+      "host_update_ms_sum": 0.744,
+      "host_update_fill_ms_max": 0.0
+    },
+    {
+      "turn": 17,
+      "tg": 8.533336395764339,
+      "prompt_n": 4,
+      "prompt_per_second": 15.99616092137887,
+      "predicted_n": 108,
+      "stop_type": "eos",
+      "elapsed_s": 12.887,
+      "cycles": 227,
+      "host_update_fill_ms_sum": 0.0,
+      "host_update_ms_sum": 0.786,
+      "host_update_fill_ms_max": 0.0
+    },
+    {
+      "turn": 18,
+      "tg": 8.57528046376399,
+      "prompt_n": 4,
+      "prompt_per_second": 15.762304448910431,
+      "predicted_n": 108,
+      "stop_type": "eos",
+      "elapsed_s": 12.83,
+      "cycles": 227,
+      "host_update_fill_ms_sum": 0.0,
+      "host_update_ms_sum": 0.831,
+      "host_update_fill_ms_max": 0.0
+    },
+    {
+      "turn": 19,
+      "tg": 8.603412821095247,
+      "prompt_n": 4,
+      "prompt_per_second": 15.791551519936833,
+      "predicted_n": 108,
+      "stop_type": "eos",
+      "elapsed_s": 12.783,
+      "cycles": 227,
+      "host_update_fill_ms_sum": 0.0,
+      "host_update_ms_sum": 0.772,
+      "host_update_fill_ms_max": 0.0
+    },
+    {
+      "turn": 20,
+      "tg": 8.644871195862807,
+      "prompt_n": 4,
+      "prompt_per_second": 15.825539255250122,
+      "predicted_n": 108,
+      "stop_type": "eos",
+      "elapsed_s": 12.723,
+      "cycles": 227,
+      "host_update_fill_ms_sum": 0.0,
+      "host_update_ms_sum": 0.839,
+      "host_update_fill_ms_max": 0.0
+    }
+  ]
+}
