@@ -8214,9 +8214,17 @@ bool moe_cache_preflight(int device, size_t host_expert_bytes, size_t aux_reserv
         std::lock_guard<std::mutex> lock(g_mutex);
         ensure_env();
     }
-    if (!g_enabled) {
+    if (!g_enabled && !g_preflight_done) {
         return false;
     }
+    // M1 Task 09 (S2 preflight repair, part 2): the early return above used to fire on `!g_enabled`
+    // alone, which made the floor re-run below unreachable after a decline: the load-time call
+    // clears `g_enabled` on the floor path, so the better-informed `common` call returned here in
+    // two lines and the latch section's own stated purpose ("a decline it reached must not survive
+    // the real number") never executed.  `g_preflight_done` is only set inside the latch section,
+    // i.e. only a FLOOR decline lets a later call through to be re-judged -- an operator disable
+    // (MOE_EXPERT_CACHE_MIB=0) and the shared-pool refusal (which returns before the latch
+    // section) still stop here.  The pass path restores `g_enabled` (see `was_declined` below).
     // wip/apu-expert-gtt P3: the GTT store IS this run's arena, so the integrated-device guard below does not
     // apply.  That guard exists because a VRAM arena on a shared pool would only copy bytes the device can
     // already read; here the tier is registered host memory, already budgeted by `-lme` and already locked, and
