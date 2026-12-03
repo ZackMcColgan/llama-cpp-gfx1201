@@ -6050,9 +6050,13 @@ void apply_prefill_seed_locked(table_t & t) {
         layer_seed_rank_locked(t, 0) == nullptr) {
         return;
     }
-    if (from_tally && (int) t.prefill_count.size() != t.n_experts) {
+    if (from_tally && (int) t.prefill_count.size() != t.n_experts && !g_static_arena) {
         return;
     }
+    // (Static mode falls through with an unallocated tally: the tally hook is inert under the
+    // staged prefill, so the vector is never allocated on this configuration -- the tally leg
+    // has been a silent no-op in dynamic mode too.  An unallocated tally is an all-zero tally,
+    // and the degraded second leg below -- the heat rank's continuation -- still applies.)
     // TODO #318: a SUBSET arena is SEEDED, not placed -- the policy defers the fill to the first miss, and the
     // tally above keeps accumulating so the prior still ranks a prefill-ladder eviction (`heat_rank_vec`).
     if (seed_defer_table(t)) {
