@@ -1251,6 +1251,32 @@ int64_t                             g_seed_deferred_tables = 0;
 int64_t                             g_seed_deferred_pools  = 0;
 int64_t                             g_seed_placed_tables   = 0;   // a covering tier, filled at sizing as before
 
+// M1 Task 09 (S2: static VRAM arena, unified residency & lifecycle lock).  With
+// `GGML_MOE_STATIC_ARENA=1` the arena becomes a STATIC allocation: once sizing and the seed have
+// placed the resident set (the end of `alloc_all_locked`), `g_arena_locked` latches and residency
+// is frozen for the rest of the run -- demand fills stop (`access_locked` serves misses cold),
+// `moe_cache_evict_slab_range` refuses, `moe_cache_shrink_step` / `moe_cache_release_arena` fail
+// fast, and pass-end adaptation never queues a residency swap.  Residency is UNIFIED per layer:
+// the seed ranks a whole layer (gate/up/down summed) and every sibling table places the same
+// experts into the same slot indices, so a (layer, expert) is resident in all three roles or in
+// none (no partial triplets; `triplet_mismatch_locked` counts violations).  With the env unset
+// every S2 path is inert and behaviour is exactly the pre-S2 cache.
+bool                                g_static_arena    = false;   // GGML_MOE_STATIC_ARENA=1
+bool                                g_arena_locked    = false;   // latched at the end of alloc_all_locked
+int                                 g_seed_heat_pct   = 100;     // MOE_EXPERT_SEED_HEAT_PCT (Step 2 blend salvage)
+std::atomic<int64_t>                g_lock_fill_blocks{0};       // demand fills refused by the freeze
+std::atomic<int64_t>                g_lock_evict_blocks{0};      // moe_cache_evict_slab_range refusals
+std::atomic<int64_t>                g_lock_yield_blocks{0};      // shrink/release refusals
+std::atomic<int64_t>                g_lock_adapt_skips{0};       // pass-end adaptation queueings skipped/dropped
+// The unified-layer seed ranks, cached per (device, layer, kind): kind 0 = persisted heat prior,
+// kind 1 = prefill tally.  Built lazily by the first sibling table that seeds; cleared whenever a
+// new sizing pass starts (`alloc_all_locked`), because the tally inputs move between passes.
+std::map<std::tuple<int, int, int>, std::vector<int32_t>> g_layer_seed_rank;
+
+static bool static_locked() {
+    return g_static_arena && g_arena_locked;
+}
+
 // True when THIS table's sizing fill is a SEED that the policy defers (fill on first miss instead).
 // `t.slots`/`t.n_experts` are known by every caller (sizing runs after the slot count is decided).
 static bool seed_defer_table(const table_t & t) {
@@ -2007,6 +2033,26 @@ void parse_env() {
                       "block-16 note).\n",
                       __func__, g_seed_policy == MOE_SEED_LAZY ? "lazy" : "auto (place what fits, defer a subset)",
                       g_seed_policy == MOE_SEED_LAZY ? ", a covering tier too" : ", a covering tier is PLACED");
+        }
+    }
+    // M1 Task 09 (S2): the static-arena lock.  `GGML_MOE_STATIC_ARENA=1` freezes residency once
+    // sizing and seeding complete (see `static_locked` and the engagement point in
+    // `alloc_all_locked`): no demand fills, no evictions, no shrink/release, no adaptation swaps.
+    // `MOE_EXPERT_SEED_HEAT_PCT` is the Step 2 seed blend's heat share (default 70 in static mode;
+    // 100 = the pre-blend behaviour); it only takes effect together with the static arena.
+    g_static_arena  = env_int("GGML_MOE_STATIC_ARENA", 0) != 0;
+    g_seed_heat_pct = env_int("MOE_EXPERT_SEED_HEAT_PCT", g_static_arena ? 70 : 100);
+    if (g_seed_heat_pct < 0)   { g_seed_heat_pct = 0; }
+    if (g_seed_heat_pct > 100) { g_seed_heat_pct = 100; }
+    if (g_static_arena) {
+        env_logf(GGML_LOG_LEVEL_WARN, "%s: GGML_MOE_STATIC_ARENA=1: residency freezes after sizing/seed "
+                      "(seed blend: heat prior %d%% of each layer's slots, prefill tally tops up the rest); "
+                      "evictions, shrink/release and adaptation swaps are refused while locked\n",
+                      __func__, g_seed_heat_pct);
+        if (g_seed_policy != MOE_SEED_EAGER) {
+            env_logf(GGML_LOG_LEVEL_WARN, "%s: GGML_MOE_STATIC_ARENA with MOE_EXPERT_SEED!=eager: deferred "
+                          "tables would stay empty under the freeze; expect cold-served misses on them\n",
+                          __func__);
         }
     }
     // wip/moe-heatmap-persistence -> V2.0 block 09 (r60): the long-horizon per-expert heat map.
@@ -5416,6 +5462,22 @@ moe_cache_alias access_locked(table_t & t, int32_t expert, void * stream,
         t.ghost[expert]++;
     }
 
+    // M1 Task 09 (S2): the frozen arena admits nothing.  A miss under the lock is served cold
+    // (the pinned host slice, exactly like an uncached table) and counted; the resident set, the
+    // slot map and the arena bytes do not move for the rest of the run.  (Salvaged from Step 2's
+    // freeze, commit 101ce548a, with its turn-count trigger replaced by the sizing-time lock and
+    // the block made unconditional: a caller that cannot take the cold answer gets the same
+    // {nullptr, false} an uncached table gives, never a fill.)
+    if (static_locked()) {
+        g_lock_fill_blocks++;
+        if (cold_ok && out_cold != nullptr) {
+            *out_cold = true;
+            g_acc_colds++;
+            g_cold_bytes += (int64_t) t.expert_bytes;
+        }
+        return { nullptr, false };
+    }
+
     if (t.slots <= 0) {
         if (cold_ok && out_cold != nullptr) {
             *out_cold = true;
@@ -5782,12 +5844,155 @@ static int pf_landing_reserve(const table_t & t) {
     return k;
 }
 
+// M1 Task 09 (S2): the UNIFIED-LAYER seed rank for `t`'s layer.  kind 0 ranks by the persisted heat
+// prior's decode band, kind 1 by the prefill tally -- in both cases SUMMED over the layer's sibling
+// tables (gate/up/down), so every sibling sorts the same experts into the same order and, placing
+// the same count into the same slot indices, ends with an identical slot map.  Returns nullptr when
+// the layer does not qualify (fewer than two siblings of the same geometry, a sibling missing the
+// ranking input, or a zero layer total): the caller then keeps the per-table behaviour for that
+// layer.  Caller holds `g_mutex`.
+static const std::vector<int32_t> * layer_seed_rank_locked(const table_t & t, int kind) {
+    const auto key = std::make_tuple(t.device, t.layer, kind);
+    const auto it  = g_layer_seed_rank.find(key);
+    if (it != g_layer_seed_rank.end()) {
+        return &it->second;
+    }
+    if (t.n_experts <= 0) {
+        return nullptr;
+    }
+    std::vector<double> score((size_t) t.n_experts, 0.0);
+    int                 n_sib = 0;
+    for (const table_t & s : g_tables) {
+        if (s.device != t.device || s.layer != t.layer || s.n_experts != t.n_experts) {
+            continue;
+        }
+        n_sib++;
+        if (kind == 0) {
+            if ((int) s.heat.size() != s.n_experts) {
+                return nullptr;
+            }
+            const std::vector<uint32_t> & rb = heat_rank_vec(s);
+            if ((int) rb.size() != s.n_experts) {
+                return nullptr;
+            }
+            for (int e = 0; e < s.n_experts; e++) {
+                score[(size_t) e] += (double) rb[(size_t) e];
+            }
+        } else {
+            if ((int) s.prefill_count.size() != s.n_experts) {
+                return nullptr;
+            }
+            for (int e = 0; e < s.n_experts; e++) {
+                score[(size_t) e] += (double) s.prefill_count[(size_t) e];
+            }
+        }
+    }
+    if (n_sib < 2) {
+        return nullptr;
+    }
+    double total = 0.0;
+    for (double v : score) {
+        total += v;
+    }
+    if (total <= 0.0) {
+        return nullptr;
+    }
+    std::vector<int32_t> rank((size_t) t.n_experts);
+    for (int e = 0; e < t.n_experts; e++) {
+        rank[(size_t) e] = e;
+    }
+    std::sort(rank.begin(), rank.end(), [&](int32_t a, int32_t b) {
+        if (score[(size_t) a] != score[(size_t) b]) {
+            return score[(size_t) a] > score[(size_t) b];
+        }
+        return a < b;
+    });
+    return &g_layer_seed_rank.emplace(key, std::move(rank)).first->second;
+}
+
+// The smallest slot count among `t`'s layer siblings: the unified seed places this many experts in
+// EVERY sibling, so a sibling with fewer slots cannot leave the others holding a partial triplet.
+static int layer_min_slots_locked(const table_t & t) {
+    int m = t.slots;
+    for (const table_t & s : g_tables) {
+        if (s.device == t.device && s.layer == t.layer && s.n_experts == t.n_experts && s.slots > 0) {
+            m = std::min(m, s.slots);
+        }
+    }
+    return m;
+}
+
+// M1 Task 09 (S2) acceptance instrumentation: an FNV-1a fingerprint of the whole slot map (arena
+// base pointers included), so a per-turn log line can prove the frozen arena did not move, and the
+// unified-residency check: for every (device, layer) sibling group, the count of experts whose
+// residency bit or slot index differs from the group's first table.  Caller holds `g_mutex`.
+static uint64_t slot_map_hash_locked() {
+    uint64_t h = 1469598103934665603ULL;
+    const auto mix = [&h](uint64_t v) {
+        for (int i = 0; i < 8; i++) {
+            h ^= (v >> (8 * i)) & 0xffULL;
+            h *= 1099511628211ULL;
+        }
+    };
+    std::vector<const table_t *> ts;
+    for (const table_t & t : g_tables) {
+        ts.push_back(&t);
+    }
+    std::sort(ts.begin(), ts.end(), [](const table_t * a, const table_t * b) {
+        if (a->device != b->device) { return a->device < b->device; }
+        if (a->layer != b->layer)   { return a->layer < b->layer; }
+        return a->role < b->role;
+    });
+    for (const table_t * t : ts) {
+        mix((uint64_t)(uintptr_t) t->arena);
+        mix((uint64_t)(int64_t) t->slots);
+        for (int32_t e : t->slot_expert) {
+            mix((uint64_t)(int64_t) e);
+        }
+    }
+    return h;
+}
+
+static int64_t triplet_mismatch_locked() {
+    int64_t bad = 0;
+    for (const table_t & t : g_tables) {
+        const table_t * ref = nullptr;
+        for (const table_t & s : g_tables) {
+            if (s.device == t.device && s.layer == t.layer && s.n_experts == t.n_experts) {
+                ref = &s;
+                break;
+            }
+        }
+        if (ref == nullptr || ref == &t) {
+            continue;
+        }
+        for (int e = 0; e < t.n_experts; e++) {
+            const auto a  = t.expert_slot.find(e);
+            const auto b  = ref->expert_slot.find(e);
+            const int  sa = a == t.expert_slot.end() ? -1 : a->second;
+            const int  sb = b == ref->expert_slot.end() ? -1 : b->second;
+            if (sa != sb) {
+                bad++;
+            }
+        }
+    }
+    return bad;
+}
+
 void apply_prefill_seed_locked(table_t & t) {
     const bool from_tally = g_prefill_seed;
-    if (!g_prefill_seed || t.identity || t.slots <= 0 || t.host == nullptr ||
-        !t.expert_slot.empty() || !heat_seed_above_floor(t)) {
+    if (!g_prefill_seed || t.identity || t.slots <= 0 || t.host == nullptr || !heat_seed_above_floor(t)) {
         return;
-    }    if (from_tally && (int) t.prefill_count.size() != t.n_experts) {
+    }
+    // M1 Task 09 (S2, Step 2 blend salvage): with the static arena on and the heat seed already
+    // placed its share of this layer, this function is the blend's second leg -- it tops the
+    // REMAINING slots up from the prefill tally (the `heat_seeded` placement below) instead of
+    // standing down.  With the arena off, a heat-seeded table is done, exactly as before.
+    const bool heat_seeded = !t.expert_slot.empty();
+    if (heat_seeded && (!g_static_arena || g_seed_heat_pct >= 100)) {
+        return;
+    }
+    if (from_tally && (int) t.prefill_count.size() != t.n_experts) {
         return;
     }
     // TODO #318: a SUBSET arena is SEEDED, not placed -- the policy defers the fill to the first miss, and the
@@ -5795,12 +6000,20 @@ void apply_prefill_seed_locked(table_t & t) {
     if (seed_defer_table(t)) {
         return;   // counted once, by the heat seed above (which always runs first)
     }
-    // Rank order.  From the tally: descending prefill frequency (expert id asc on a tie).
+    // Rank order.  From the tally: descending prefill frequency (expert id asc on a tie).  In
+    // static mode the rank is the layer's (summed over the sibling tables), so every sibling --
+    // and the top-up leg below -- places the same experts into the same slots.
     std::vector<int32_t> rank((size_t) t.n_experts);
     for (int e = 0; e < t.n_experts; e++) {
         rank[(size_t) e] = e;
     }
-    if (from_tally) {
+    const std::vector<int32_t> * layer_rank = nullptr;
+    if (g_static_arena && from_tally) {
+        layer_rank = layer_seed_rank_locked(t, 1);
+    }
+    if (layer_rank != nullptr) {
+        rank = *layer_rank;
+    } else if (from_tally) {
         int64_t total = 0;
         for (int e = 0; e < t.n_experts; e++) {
             total += t.prefill_count[(size_t) e];
@@ -5822,18 +6035,47 @@ void apply_prefill_seed_locked(table_t & t) {
     if (k > t.slots) {
         k = t.slots;
     }
+    // M1 Task 09 (S2): the placement list.  Normally the rank's first `k` experts go into slots
+    // [0, k).  For the blend's top-up leg the heat seed already owns a prefix of the slots, so the
+    // list is the first (k - cursor) NON-resident experts of the rank, placed from `cursor` on --
+    // with the layer rank every sibling builds the same list and fills the same slots.  The
+    // batched placement queue always targets slots [0, k), so the top-up leg takes the serial
+    // path (explicit per-slot destination).
+    std::vector<int32_t> place;
+    int                  first_slot = 0;
+    if (heat_seeded) {
+        first_slot = (int) t.expert_slot.size();
+        if (layer_rank != nullptr) {
+            const int lslots = layer_min_slots_locked(t);
+            if (k > lslots) {
+                k = lslots;
+            }
+        }
+        for (int32_t e : rank) {
+            if ((int) place.size() >= k - first_slot) {
+                break;
+            }
+            if (t.expert_slot.find(e) == t.expert_slot.end()) {
+                place.push_back(e);
+            }
+        }
+    } else {
+        place.assign(rank.begin(), rank.begin() + k);
+    }
     int seeded = 0;
     bool ok = true;
     // rNNN: the sizing fills are a placement -- queue them, then publish in rank order (see
     // `fill_slots_read_locked`; `MOE_EXPERT_FILL_QD=1` is the serial A/B).
     const int64_t        t_fill = ggml_time_us();
     std::vector<uint8_t> batch_ok;
-    const bool           batched = fill_slots_read_locked(t, rank.data(), k, batch_ok);
-    for (int i = 0; i < k; i++) {
-        const int32_t e  = rank[(size_t) i];
+    const bool           batched = first_slot == 0 &&
+                                   fill_slots_read_locked(t, place.data(), (int) place.size(), batch_ok);
+    for (int j = 0; j < (int) place.size(); j++) {
+        const int     i  = first_slot + j;
+        const int32_t e  = place[(size_t) j];
         void *        dst = (char *) t.arena + (size_t) i * t.expert_bytes;
         if (batched) {
-            if (!batch_ok[(size_t) i]) {
+            if (!batch_ok[(size_t) j]) {
                 ok = false;   // the serial arm's failure path, one slot later or sooner
                 break;
             }
@@ -5915,29 +6157,51 @@ void apply_heat_seed_locked(table_t & t) {
     // TODO #88: rank by the DECODE band (with the combined vector as the fallback), because the arena serves
     // the decode/verify band.  `heat`'s own total is what decides whether there is a prior at all.
     const std::vector<uint32_t> & rank_by = heat_rank_vec(t);
-    uint64_t total = 0;
-    for (uint32_t v : t.heat) {
-        total += v;
-    }
-    if (total == 0) {
-        return;
+    // M1 Task 09 (S2): in static mode the seed rank is the layer's (the prior summed over the
+    // sibling tables) and the blend cap applies: the heat prior takes `g_seed_heat_pct` of the
+    // layer's slots and the prefill tally tops up the rest (`apply_prefill_seed_locked`).
+    const std::vector<int32_t> * layer_rank = g_static_arena ? layer_seed_rank_locked(t, 0) : nullptr;
+    if (layer_rank == nullptr) {
+        uint64_t total = 0;
+        for (uint32_t v : t.heat) {
+            total += v;
+        }
+        if (total == 0) {
+            return;
+        }
     }
     std::vector<int32_t> rank((size_t) t.n_experts);
     for (int e = 0; e < t.n_experts; e++) {
         rank[(size_t) e] = e;
     }
-    std::sort(rank.begin(), rank.end(), [&](int32_t a, int32_t b) {
-        if (rank_by[(size_t) a] != rank_by[(size_t) b]) {
-            return rank_by[(size_t) a] > rank_by[(size_t) b];
-        }
-        return a < b;
-    });
+    if (layer_rank != nullptr) {
+        rank = *layer_rank;
+    } else {
+        std::sort(rank.begin(), rank.end(), [&](int32_t a, int32_t b) {
+            if (rank_by[(size_t) a] != rank_by[(size_t) b]) {
+                return rank_by[(size_t) a] > rank_by[(size_t) b];
+            }
+            return a < b;
+        });
+    }
     int k = t.n_experts;
     if (g_prefill_seed_n > 0 && g_prefill_seed_n < k) {
         k = g_prefill_seed_n;
     }
     if (k > t.slots) {
         k = t.slots;
+    }
+    if (layer_rank != nullptr) {
+        const int lslots = layer_min_slots_locked(t);
+        if (k > lslots) {
+            k = lslots;
+        }
+        if (g_seed_heat_pct < 100) {
+            k = std::min(k, (lslots * g_seed_heat_pct) / 100);
+        }
+    } else if (g_static_arena && g_seed_heat_pct < 100) {
+        // The layer did not qualify for unified seeding; the blend share still applies per table.
+        k = std::min(k, (t.slots * g_seed_heat_pct) / 100);
     }
     int  seeded = 0;
     bool ok = true;
@@ -7283,6 +7547,8 @@ void alloc_all_locked() {
     if (g_sized) {
         return;
     }
+    g_layer_seed_rank.clear();   // M1 Task 09 (S2): a new sizing pass invalidates the unified-layer
+                                 // seed ranks (their tally inputs move between passes)
     g_floor_active = g_enabled && !g_tables.empty();
     // Already disabled before the first graph (the slab could not give the cache a usable arena, or an
     // explicit `MOE_EXPERT_CACHE_MIB=0`): nothing to size.  See `moe_cache_disable_streaming` for why the
@@ -8050,6 +8316,24 @@ void alloc_all_locked() {
     for (table_t & t : g_tables) {
         t.dr_pool_ok = t.slots > 0 && !table_cold_ok(t) && pool_covers_table_peek_locked(t);
     }
+    // M1 Task 09 (S2): sizing and seeding are complete -- the static arena LOCKS here.  From this
+    // point the resident set is frozen: demand fills stop, slab evictions refuse, shrink/release
+    // fail fast and pass-end adaptation never queues a swap.  The fingerprint and the triplet
+    // check are logged at WARN so the freeze state is visible in a server log (llama-server
+    // demotes llama/ggml INFO to trace).
+    if (g_static_arena && g_enabled && !g_tables.empty()) {
+        g_arena_locked = true;
+        int64_t arena_b = 0;
+        for (const table_t & t : g_tables) {
+            if (t.slots > 0) {
+                arena_b += (int64_t) t.slots * (int64_t) t.expert_bytes;
+            }
+        }
+        GGML_LOG_WARN("%s: static arena LOCKED: %zu tables, %.1f MiB resident, slot-map hash %016llx, "
+                      "triplet_mismatch=%lld at lock time\n",
+                      __func__, g_tables.size(), (double) arena_b / (1024.0 * 1024.0),
+                      (unsigned long long) slot_map_hash_locked(), (long long) triplet_mismatch_locked());
+    }
 }
 
 // wip/flash-next-prefill: one COPY of this device's host expert set, for the transport selector.
@@ -8101,7 +8385,15 @@ int64_t moe_cache_pass_end(int device, void * stream) {
         }
     }
     g_takeover_stale += cleared;
-    adapt_pass_end_locked(device, stream);   // P2-1: the one place adaptation is queued from
+    // M1 Task 09 (S2): while the static arena is locked, pass-end adaptation never queues a
+    // residency swap (its commits would rewrite slot maps under the freeze).  Heat OBSERVATION
+    // (`moe_cache_heat_observe`, the routing tally) continues -- only the residency mutation is
+    // gated.  This is the `moe_cache_pass_guard` destructor's path from ggml-cuda.cu.
+    if (static_locked()) {
+        g_lock_adapt_skips++;
+    } else {
+        adapt_pass_end_locked(device, stream);   // P2-1: the one place adaptation is queued from
+    }
     return cleared;
 }
 
@@ -8568,6 +8860,25 @@ bool moe_cache_get_stats(int64_t * hits, int64_t * misses, int64_t * arena_bytes
     if (hits != nullptr)        { *hits = h; }
     if (misses != nullptr)      { *misses = m; }
     if (arena_bytes != nullptr) { *arena_bytes = a; }
+    // M1 Task 09 (S2): the per-turn freeze proof.  The server calls this once per finished turn,
+    // so in static mode each call logs the slot-map fingerprint, the triplet check and the
+    // cumulative eviction total: turn 1 vs turn N must show the same hash, triplet_mismatch 0 and
+    // no eviction growth.  WARN because llama-server demotes INFO to trace.
+    if (g_static_arena) {
+        static int64_t s_stats_calls = 0;
+        s_stats_calls++;
+        int64_t ev = 0;
+        for (const table_t & t : g_tables) {
+            ev += t.evictions;
+        }
+        GGML_LOG_WARN("%s: static arena turn %lld: slot-map hash %016llx, triplet_mismatch=%lld, "
+                      "evictions=%lld, lock blocks: fills=%lld evict=%lld yield=%lld adapt=%lld, locked=%d\n",
+                      __func__, (long long) s_stats_calls, (unsigned long long) slot_map_hash_locked(),
+                      (long long) triplet_mismatch_locked(), (long long) ev,
+                      (long long) g_lock_fill_blocks.load(), (long long) g_lock_evict_blocks.load(),
+                      (long long) g_lock_yield_blocks.load(), (long long) g_lock_adapt_skips.load(),
+                      g_arena_locked ? 1 : 0);
+    }
     // wip/moe-heatmap-persistence: the debounced flush.  This is the server's per-turn seam, so a long
     // run writes the heat map at most once per `MOE_EXPERT_HEATMAP_DEBOUNCE_S` (default 60 s); the
     // process-exit flush in `moe_cache_report` is the backstop.
@@ -8691,6 +9002,14 @@ bool moe_cache_shrink_step(int device) {
     // one or two tables is normally enough -- far better than releasing the whole cache.  The freed
     // table falls back to the host expert path; every other table keeps its arena and hit rate.
     if (!g_enabled) {
+        return false;
+    }
+    // M1 Task 09 (S2): the locked arena never yields a table to a compute allocation; the caller's
+    // OOM loop (ggml-cuda.cu) sees `false` and stops, exactly as when nothing is left to free.
+    if (static_locked()) {
+        g_lock_yield_blocks++;
+        GGML_LOG_WARN("%s: static arena is locked; refusing to stand a table down for device %d\n",
+                      __func__, device);
         return false;
     }
     std::lock_guard<std::mutex> lock(g_mutex);
@@ -8819,6 +9138,12 @@ bool moe_cache_release_arena() {
     // the rest of the run (the CPU expert path serves the experts); correctness is unaffected -- only
     // the decode speed.  Returns true when an arena was actually released.
     if (!g_enabled) {
+        return false;
+    }
+    // M1 Task 09 (S2): the locked arena is never released mid-run.
+    if (static_locked()) {
+        g_lock_yield_blocks++;
+        GGML_LOG_WARN("%s: static arena is locked; refusing to release the arena\n", __func__);
         return false;
     }
     std::lock_guard<std::mutex> lock(g_mutex);
@@ -9594,6 +9919,18 @@ bool moe_cache_rearm() {
 // Called with `g_slab_mutex` NOT held (the slab releases it around this call) but WITH the cache lock, so
 // the slab's own lock is taken here -- ordering is always cache -> slab.
 size_t moe_cache_evict_slab_range(int device, void * lo, void * hi) {
+    // M1 Task 09 (S2): the locked arena's bytes are never handed back to the slab.  This is the
+    // choke point for every caller (the five in ggml-cuda-slab.cu and the fault-injection
+    // diagnostic in this file): refuse before any state moves -- not even the write sequence.
+    // Callers treat a 0 return as "nothing was in the range" and keep their bookkeeping; that is
+    // safe here because the seeded tables sit above the seed floor and the demand freeze means
+    // no resident bytes can appear in a post-lock reclaim band for this workload.
+    if (static_locked()) {
+        g_lock_evict_blocks++;
+        GGML_LOG_WARN("%s: static arena is locked; refusing to evict slab range [%p, %p) on device %d\n",
+                      __func__, lo, hi, device);
+        return 0;
+    }
     g_write_seq++;
     if (!g_enabled) {
         return 0;
@@ -13903,6 +14240,19 @@ static int adapt_effective_budget_locked(int device) {
 // rest of the run.  Caller holds g_mutex and the table's device context.
 static void adapt_commit_locked(table_t & t) {
     if (!t.adapt_in_flight || t.adapt_ev == nullptr) {
+        return;
+    }
+    // M1 Task 09 (S2): a swap queued before the lock engaged must not land under the freeze.
+    // Drop it and release the busy flags so the slots stay ordinary residents.
+    if (static_locked()) {
+        for (const auto & sw : t.adapt_pending) {
+            if (sw.slot >= 0 && sw.slot < (int) t.adapt_slot_busy.size()) {
+                t.adapt_slot_busy[(size_t) sw.slot] = 0;
+            }
+        }
+        t.adapt_pending.clear();
+        t.adapt_in_flight = false;
+        g_lock_adapt_skips++;
         return;
     }
     if (cudaEventQuery(t.adapt_ev) != cudaSuccess) {
