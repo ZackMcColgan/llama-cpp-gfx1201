@@ -1252,8 +1252,10 @@ int64_t                             g_seed_deferred_pools  = 0;
 int64_t                             g_seed_placed_tables   = 0;   // a covering tier, filled at sizing as before
 
 // M1 Task 09 (S2: static VRAM arena, unified residency & lifecycle lock).  With
-// `GGML_MOE_STATIC_ARENA=1` the arena becomes a STATIC allocation: once sizing and the seed have
-// placed the resident set (the end of `alloc_all_locked`), `g_arena_locked` latches and residency
+// `GGML_MOE_STATIC_ARENA=1` the arena becomes a STATIC allocation: sizing runs at startup, but
+// `g_arena_locked` latches only after the first full server turn has completed (Task 09b --
+// counted at `moe_cache_get_stats`, Step 2's original turn-count seam), so the first prompt's
+// prefill runs fully dynamic; from then on residency
 // is frozen for the rest of the run -- demand fills stop (`access_locked` serves misses cold),
 // `moe_cache_evict_slab_range` refuses, `moe_cache_shrink_step` / `moe_cache_release_arena` fail
 // fast, and pass-end adaptation never queues a residency swap.  Residency is UNIFIED per layer:
@@ -1263,6 +1265,7 @@ int64_t                             g_seed_placed_tables   = 0;   // a covering 
 // every S2 path is inert and behaviour is exactly the pre-S2 cache.
 bool                                g_static_arena    = false;   // GGML_MOE_STATIC_ARENA=1
 bool                                g_arena_locked    = false;   // latched by static_try_lock_locked
+int64_t                             g_static_turns_done = 0;     // finished server turns, counted at moe_cache_get_stats (Task 09b)
 bool                                g_static_seed_sweep = false; // true only inside the lock-time seed sweep
 int                                 g_seed_heat_pct   = 100;     // MOE_EXPERT_SEED_HEAT_PCT (Step 2 blend salvage)
 std::atomic<int64_t>                g_lock_fill_blocks{0};       // demand fills refused by the freeze
@@ -2037,8 +2040,9 @@ void parse_env() {
         }
     }
     // M1 Task 09 (S2): the static-arena lock.  `GGML_MOE_STATIC_ARENA=1` freezes residency once
-    // sizing and seeding complete (see `static_locked` and the engagement point in
-    // `alloc_all_locked`): no demand fills, no evictions, no shrink/release, no adaptation swaps.
+    // sizing has latched and the first full turn has completed (see `static_locked` and the
+    // engagement point in `static_try_lock_locked`): no demand fills, no evictions, no
+    // shrink/release, no adaptation swaps.
     // `MOE_EXPERT_SEED_HEAT_PCT` is the Step 2 seed blend's heat share (default 70 in static mode;
     // 100 = the pre-blend behaviour); it only takes effect together with the static arena.
     g_static_arena  = env_int("GGML_MOE_STATIC_ARENA", 0) != 0;
@@ -2046,7 +2050,7 @@ void parse_env() {
     if (g_seed_heat_pct < 0)   { g_seed_heat_pct = 0; }
     if (g_seed_heat_pct > 100) { g_seed_heat_pct = 100; }
     if (g_static_arena) {
-        env_logf(GGML_LOG_LEVEL_WARN, "%s: GGML_MOE_STATIC_ARENA=1: residency freezes after sizing/seed "
+        env_logf(GGML_LOG_LEVEL_WARN, "%s: GGML_MOE_STATIC_ARENA=1: residency freezes after the first full turn "
                       "(seed blend: heat prior %d%% of each layer's slots, prefill tally tops up the rest); "
                       "evictions, shrink/release and adaptation swaps are refused while locked\n",
                       __func__, g_seed_heat_pct);
@@ -7662,11 +7666,21 @@ static void static_seed_sweep_locked() {
 
 // M1 Task 09 (S2): lock engagement.  Called from `moe_cache_pass_end` and `moe_cache_get_stats`
 // (NOT from the sizing pass itself): the first prefill->decode drop and its re-arm cycle run
-// after sizing, and the seed must see the layout they leave behind.  The first pass end after
-// sizing has latched is the earliest moment that layout is final.  Caller holds `g_mutex`.
+// after sizing, and the seed must see the layout they leave behind.  Caller holds `g_mutex`.
+// M1 Task 09b: engagement is DEFERRED until the first full server turn has completed
+// (`g_static_turns_done`, counted at `moe_cache_get_stats` -- the same turn-count seam Step 2's
+// original freeze used).  Task 09's engagement fired at the startup probe's pass end (0:26.6),
+// BEFORE turn 1's task started (0:31.0), so the entire prompt prefill ran under the demand-fill
+// freeze and the frozen arena served NaN-contaminated logits on every turn (Task 09 record,
+// section 4(d)).  With the deferral, turn 1 -- prefill-band landing admissions included --
+// behaves exactly as dynamic mode; the sweep runs over the layout turn 1 leaves behind, at the
+// `moe_cache_get_stats` call that reports turn 1 finished, before turn 2's first pass.
 static void static_try_lock_locked() {
     if (!g_static_arena || g_arena_locked || !g_enabled || !g_sized || g_tables.empty()) {
         return;
+    }
+    if (g_static_turns_done < 1) {
+        return;   // Task 09b: the freeze waits for the first full turn
     }
     static_seed_sweep_locked();
     g_arena_locked = true;
@@ -9004,6 +9018,15 @@ bool moe_cache_get_stats(int64_t * hits, int64_t * misses, int64_t * arena_bytes
         return false;
     }
     std::lock_guard<std::mutex> lock(g_mutex);
+    // M1 Task 09b: this call IS the turn boundary (the server calls it exactly once per
+    // finished turn), so count the finished turn BEFORE the lock backstop below: the first
+    // call (turn 1 finished) is the earliest moment the deferred static lock may engage --
+    // after the full turn, before the next turn's first pass, never mid-prefill.  This
+    // counter gates the lock; the `s_stats_calls` counter further down only numbers the
+    // per-turn log line and counts the same seam.
+    if (g_static_arena) {
+        g_static_turns_done++;
+    }
     static_try_lock_locked();   // M1 Task 09 (S2): backstop lock engagement (no-op once locked)
     int64_t h = 0, m = 0, a = 0;
     for (const table_t & t : g_tables) {
