@@ -5922,6 +5922,24 @@ static int layer_min_slots_locked(const table_t & t) {
     return m;
 }
 
+// M1 Task 09 (S2): the seed-floor decision, made LAYER-uniform.  `heat_seed_above_floor` is a
+// per-table slab-geometry test, and the slab layout does not respect layer boundaries: on the
+// field config it straddles layer 40 (gate/up below the floor, down above it), so a per-table
+// decision seeds the down table alone -- a partial triplet, exactly what the unified residency
+// invariant forbids.  Under the static arena a layer therefore seeds only when EVERY sibling is
+// above the floor; a straddled layer abstains as a whole (its experts are cold-served, like the
+// fully-below-floor layers, which abstain under the per-table test already).  The predicate is a
+// pure function of the sizing-time layout, so every sibling evaluates it identically.
+static bool layer_seed_floor_ok_locked(const table_t & t) {
+    for (const table_t & s : g_tables) {
+        if (s.device == t.device && s.layer == t.layer && s.n_experts == t.n_experts &&
+            !heat_seed_above_floor(s)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 // M1 Task 09 (S2) acceptance instrumentation: an FNV-1a fingerprint of the whole slot map (arena
 // base pointers included), so a per-turn log line can prove the frozen arena did not move, and the
 // unified-residency check: for every (device, layer) sibling group, the count of experts whose
@@ -6005,6 +6023,10 @@ void apply_prefill_seed_locked(table_t & t) {
     if (heat_seeded && (!g_static_arena || g_seed_heat_pct >= 100)) {
         return;
     }
+    // M1 Task 09 (S2): layer-uniform seed floor (see `layer_seed_floor_ok_locked`).
+    if (g_static_arena && !layer_seed_floor_ok_locked(t)) {
+        return;
+    }
     if (from_tally && (int) t.prefill_count.size() != t.n_experts) {
         return;
     }
@@ -6023,6 +6045,16 @@ void apply_prefill_seed_locked(table_t & t) {
     const std::vector<int32_t> * layer_rank = nullptr;
     if (g_static_arena && from_tally) {
         layer_rank = layer_seed_rank_locked(t, 1);
+        if (layer_rank == nullptr && heat_seeded) {
+            // The host prefill tally is inert under the default staged prefill (the expert upload
+            // is intercepted before the tally hook -- see the tally site in
+            // `moe_cache_update_host`), so on this configuration the blend's second leg has no
+            // tally to rank by at sizing time.  Degrade to the heat rank's continuation (the
+            // prior's next experts, placed by the top-up loop below) rather than leaving the
+            // blend's slots empty: the two-leg structure is unchanged, and a configuration with
+            // a live tally uses it verbatim.
+            layer_rank = layer_seed_rank_locked(t, 0);
+        }
     }
     if (layer_rank != nullptr) {
         rank = *layer_rank;
@@ -6032,14 +6064,26 @@ void apply_prefill_seed_locked(table_t & t) {
             total += t.prefill_count[(size_t) e];
         }
         if (total <= 0) {
-            return;
-        }
-        std::sort(rank.begin(), rank.end(), [&](int32_t a, int32_t b) {
-            if (t.prefill_count[(size_t) a] != t.prefill_count[(size_t) b]) {
-                return t.prefill_count[(size_t) a] > t.prefill_count[(size_t) b];
+            if (!(heat_seeded && g_static_arena)) {
+                return;
             }
-            return a < b;
-        });
+            // The same degraded second leg, per-table (the layer did not qualify for the
+            // unified rank): continue down this table's heat prior.
+            const std::vector<uint32_t> & rank_by = heat_rank_vec(t);
+            std::sort(rank.begin(), rank.end(), [&](int32_t a, int32_t b) {
+                if (rank_by[(size_t) a] != rank_by[(size_t) b]) {
+                    return rank_by[(size_t) a] > rank_by[(size_t) b];
+                }
+                return a < b;
+            });
+        } else {
+            std::sort(rank.begin(), rank.end(), [&](int32_t a, int32_t b) {
+                if (t.prefill_count[(size_t) a] != t.prefill_count[(size_t) b]) {
+                    return t.prefill_count[(size_t) a] > t.prefill_count[(size_t) b];
+                }
+                return a < b;
+            });
+        }
     }
     int k = t.n_experts;
     if (g_prefill_seed_n > 0 && g_prefill_seed_n < k) {
@@ -6162,6 +6206,10 @@ void apply_heat_seed_locked(table_t & t) {
                           __func__, t.layer, t.role.c_str(),
                           g_seed_policy == MOE_SEED_LAZY ? "lazy" : "auto", t.slots, t.n_experts);
         }
+        return;
+    }
+    // M1 Task 09 (S2): layer-uniform seed floor (see `layer_seed_floor_ok_locked`).
+    if (g_static_arena && !layer_seed_floor_ok_locked(t)) {
         return;
     }
     if (g_seed_policy == MOE_SEED_AUTO && t.slots >= t.n_experts) {
