@@ -1,4 +1,4 @@
-// wip/moe-expert-cache — Phase 1a foundation.  See moe-expert-cache.h for the contract.
+﻿// wip/moe-expert-cache â€” Phase 1a foundation.  See moe-expert-cache.h for the contract.
 
 #include "moe-expert-cache.h"
 #include "ggml-cuda-moe-cache-hooks.cuh"   // wip/flash-next-prefill: ggml_cuda_device_h2d_gbps()
@@ -605,7 +605,7 @@ int64_t g_pool_ram_cap     = -1;     // bytes; -1 = not computed yet
 int64_t g_pool_ram_used    = 0;      // bytes pinned by the pools built so far
 // wip/host-pool-speed W3: the ceiling's DISTRIBUTION.  The clamp used to shave the REGISTRATION-ORDER TAIL
 // down to the one-slot floor, which starved the last ~14 tables of a 144-table model at RAM_PCT 70 and cost
-// 40 % of decode for 10 % fewer slots (README §14.6).  Instead the planned total is compared with the
+// 40 % of decode for 10 % fewer slots (README Â§14.6).  Instead the planned total is compared with the
 // ceiling ONCE and every table's slot count is scaled by the same factor, so a tightened ceiling now costs
 // coverage everywhere instead of killing a few tables.  -1 = the scale has not been decided yet.
 double  g_pool_ram_scale   = -1.0;
@@ -613,7 +613,7 @@ double  g_pool_ram_scale   = -1.0;
 // resolution of `auto`/FRAC/COV.  An explicit absolute budget is a reservation: MOE_HOST_POOL_RAM_PCT does
 // not scale it (a refused pinned allocation reports itself instead), which is what made `-lme 70` mean 70.
 bool    g_pool_budget_explicit = false;
-int64_t g_preflight_host_bytes = 0;  // Σ host expert bytes over host-expert devices (the AUTO basis)
+int64_t g_preflight_host_bytes = 0;  // Î£ host expert bytes over host-expert devices (the AUTO basis)
 bool    g_pool_prewarm     = true;   // MOE_HOST_POOL_PREWARM: fill every pool slot when it is built
 // wip/host-read-transport (TODO #306, widened): WHICH SOURCE a BUFFERED per-expert host read uses.  The
 // delivered code copies out of the read-only model mapping -- one demand fault per 4 KiB page -- and only
@@ -710,7 +710,7 @@ int64_t g_pool_total_bytes = 0;   // PROCESS-WIDE total budget (split over all r
 // experts per token, so the total is a constant) but its CONCENTRATION: `cov` sizing asks for the slots a table
 // needs to hold `MOE_HOST_POOL_COV_PCT` of its own prior mass, fitted to the same total byte budget.  Offline on
 // the 122B-A10B trace at FRAC 80 that takes the disk tier from 48.7 to 28.5 MiB per decode token with `h`
-// unchanged (`wip/host-pool-speed/tools/pool-sizing-sim.py`, HANDOVER §4/F6).  0 = uniform (default until gated).
+// unchanged (`wip/host-pool-speed/tools/pool-sizing-sim.py`, HANDOVER Â§4/F6).  0 = uniform (default until gated).
 int     g_pool_sizing      = 0;      // MOE_HOST_POOL_SIZING: 0 = uniform, 1 = cov
 int     g_pool_cov_pct     = 90;     // MOE_HOST_POOL_COV_PCT: the mass fraction `cov` sizing targets
 bool    g_pool_cov_fit     = false;  // the one-shot fit has run
@@ -1000,7 +1000,7 @@ int64_t                             g_stage_overfetch_experts = 0;
 int64_t                             g_uploadp_calls   = 0;   // moe_cache_upload_pageable serviced ranges
 int64_t                             g_uploadp_bytes   = 0;   // ... and the bytes that took the bounce path
 int64_t                             g_bounce_bytes    = 0;   // pinned ring bytes ever allocated (freed at teardown)
-// Demand-fill cost accounting (README §16): wall time spent INSIDE the synchronous fill, split by source, and
+// Demand-fill cost accounting (README Â§16): wall time spent INSIDE the synchronous fill, split by source, and
 // the bytes it moved.  Read against the run's token count to size the overlap/coalesce candidate.
 int64_t                             g_fill_read_calls   = 0;   // fills that hit storage (O_DIRECT / pread)
 int64_t                             g_fill_read_us      = 0;
@@ -1372,7 +1372,7 @@ bool                                g_prov_evict      = false; // MOE_EXPERT_CAC
 int                                 g_prefill_seed_n  = 0;     // MOE_EXPERT_CACHE_PREFILL_SEED_N: cap seeded experts/table (0 = all slots)
 // V2.0 block 09 (r74): size+seed the arena on the priming pass (the warmup), not the first real decode,
 // so the first request does not pay the arena allocation + seed.  DEFAULT ON
-// (`MOE_EXPERT_CACHE_SIZE_AT_PRIME=0` restores the deferred sizing).  See ENVIRONMENT.md §2.
+// (`MOE_EXPERT_CACHE_SIZE_AT_PRIME=0` restores the deferred sizing).  See ENVIRONMENT.md Â§2.
 bool                                g_size_at_prime   = true;
 // V2.0 block 09 (r74): true only for the priming-time sizing, so it does not call `slab_extend_all`
 // (which would map the reserve the wide prefill/transients still need).
@@ -3032,7 +3032,7 @@ static void pool_transport_init_locked(const table_t & t, int64_t planned_pool) 
     // arena slot (P4b), deleting the bounce copy AND the H2D, which no read timer in this ladder can see.  So the
     // probe below cannot discover it (it needs a 1.5x win on per-read times; the end-to-end win is ~1.15x) and
     // with a frozen prior it never latches `file` -- measured 0 of 5 runs, 25.4 against 28.8 t/s, a systematic
-    // ~11 % (MEASUREMENTS.md §23.3).  Starting on `file` therefore buys the win deterministically.
+    // ~11 % (MEASUREMENTS.md Â§23.3).  Starting on `file` therefore buys the win deterministically.
     //
     // Deliberately NARROW:
     //   * the GTT arena tier only (`g_gtt_arena`) -- the discrete host pool keeps r262's optimistic map start
@@ -3187,7 +3187,7 @@ static void pool_transport_observe_locked(int64_t bytes, int64_t us) {
 // wip/host-pool-speed W3: the ceiling is applied as ONE proportional scale over every table, not as a shave
 // of whichever tables happen to register last.  The old form gave the registration-order tail ONE slot each
 // once the running total reached the cap -- measured on the 122B at `RAM_PCT=70`: 14 of 144 tables at 1 slot
-// and **-40 % decode** for 10 % fewer slots (README §14.6), and on the 3-GPU pair at `FRAC=100` the same
+// and **-40 % decode** for 10 % fewer slots (README Â§14.6), and on the 3-GPU pair at `FRAC=100` the same
 // effect alone dropped the pool's hit rate from 0.91 to 0.78.  A proportional shave costs every table a
 // little coverage instead, which is what a memory ceiling should do.
 //
@@ -3684,7 +3684,7 @@ static host_pool_t * table_pool_locked(table_t & t) {
         static const char * pool_alloc = [] { const char * e = getenv("MOE_HOST_POOL_ALLOC"); return e != nullptr ? e : "thp"; }();
         const size_t pool_bytes = (size_t) slots * t.host_bytes;
         // rNNN: PLACEMENT ALIGNMENT.  The pool is allocated with one alignment unit of slack at BOTH ends and
-        // its `base` is shifted by `file_offs % POOL_PLACE_ALIGN`, which makes `base ≡ file_offs (mod align)`.
+        // its `base` is shifted by `file_offs % POOL_PLACE_ALIGN`, which makes `base â‰¡ file_offs (mod align)`.
         // Every slot then inherits the congruence (`base + s*host_bytes` vs `file_offs + e*host_bytes`, equal
         // mod align whenever `host_bytes` is a multiple of it), so an O_DIRECT placement read needs a bounce
         // only for the two ends of the request instead of for the whole expert -- and the MIRROR fill, whose
@@ -3916,7 +3916,7 @@ static bool pool_fill_slot_locked(host_pool_t & p, int expert, char * dst) {
 static bool pool_fill_slot_locked_impl(host_pool_t & p, int expert, char * dst) {
     // wip/host-pool-speed: the fill's WALL TIME, by source.  A demand fill is synchronous (the host thread
     // blocks on it), so this is the number that decides whether an overlapped/coalesced fill is worth
-    // building at all (README §16).  Two clock reads per fill: fills are ~1 per miss, so this is free.
+    // building at all (README Â§16).  Two clock reads per fill: fills are ~1 per miss, so this is free.
     const int64_t t0 = ggml_time_us();
     const size_t rel = (size_t) expert * p.host_bytes;
     const bool   use_disk = g_pool_dio && pool_file_io_available();
@@ -4039,7 +4039,7 @@ static void pool_free_locked(host_pool_t & p) {
     p.slot_ev.clear();
     if (p.base != nullptr) {
         // r215: an `mmap`+THP pool is released with unregister+munmap.  `cudaHostUnregister` ALONE does not
-        // give the pages back on this stack (measured in `archive/work/host-expert-eager-push/`, P4 §5:
+        // give the pages back on this stack (measured in `archive/work/host-expert-eager-push/`, P4 Â§5:
         // 2.0 of 256 MiB re-readable after unregister, i.e. still pinned; and it is not deferred) -- the pin
         // is tied to the VMA, so the `munmap` is what releases it.  Verified on teardown: AnonHugePages
         // 48.97 GiB -> 0 and MemAvailable back to baseline.
@@ -4422,7 +4422,7 @@ static void pool_rank_experts_locked(const table_t & t, std::vector<int32_t> & o
     // workload's own top-64 expert set at 10.5 % against a 12.5 % chance level -- WORSE than chance -- while
     // the decode counter is 24.2 %.  Modelled worth (same arena and pool, zero extra copies): 26.1 -> 23.3
     // MiB/token of L3 at `always` admission, 46.8 -> 39.0 at FRAC 40 (`wip/host-expert-split/
-    // STEP1-REPLAY.md` §7).  Default 0 keeps the shipped behaviour byte-identical; the A/B is one env var.
+    // STEP1-REPLAY.md` Â§7).  Default 0 keeps the shipped behaviour byte-identical; the A/B is one env var.
     //   0 combined  `t.heat` (historical)
     //   1 decode    `heat_rank_vec()` -- the vector the arena seeds from
     //   2 floor     the prefill-hot `g_pool_rank_floor` % first (the staging duty), the rest by decode
@@ -4787,13 +4787,13 @@ static int bounce_acquire(table_t & t) {
         return i;
     }
     // wip/host-pool-speed: MEASURED, and deliberately NOT capped.  The grow-on-demand ring was suspected of
-    // unbounded growth (charter §4.4 / PR #267's 0010), and it does hold 2.2-3.0 GiB of pinned bounce on the
+    // unbounded growth (charter Â§4.4 / PR #267's 0010), and it does hold 2.2-3.0 GiB of pinned bounce on the
     // 122B -- but the memory is the PREFILL MISS path's (one entry per expert in flight while a whole table's
     // miss set is read), and capping it costs 8-25 % of prefill at FRAC 80 (cap 8: prefill 573-644 vs 759-763;
     // cap 4: 870-891; cap 2: 846-839, all against 918-921 at FRAC 100 where nothing binds).  The scheduler-copy
     // path never exceeds ~5 entries, so a cap there is inert.  The fix for the memory is fewer, LARGER fills
     // (coalesce a run of consecutive missing experts into one pinned read), not a smaller ring -- see
-    // wip/host-pool-speed README §16.
+    // wip/host-pool-speed README Â§16.
     // Cap per-table bounce ring growth once WDDM aperture is tight or >= 2 entries exist,
     // waiting on entry 0 to drain instead of failing or growing to 700+ MiB across 144 tables.
     auto wait_reuse_zero = [&]() -> int {
@@ -5255,7 +5255,7 @@ static bool direct_fill_wanted() {
 // this fill is about to overwrite may still be read by work the previous ubatch queued on `stream`.  The bounce
 // path is safe without a sync because its copy is stream-ordered; a host `pread` is not.  So drain the stream
 // first -- and count the drain separately, because that cost is the whole question this optimisation has to
-// answer (MEASUREMENTS.md §21).
+// answer (MEASUREMENTS.md Â§21).
 static bool fill_slot_direct_locked(table_t & t, char * dst, int32_t expert, void * stream) {
     // ONLY the GTT arena tier: `dst` has to be REGISTERED HOST MEMORY.  The same helper on the discrete pool
     // path would be handed a device pointer (the prefill staging ring), and a `pread` into that is a segfault.
@@ -7651,7 +7651,11 @@ static void static_seed_sweep_locked() {
     for (table_t & t : g_tables) {
         apply_heat_seed_locked(t);
         apply_prefill_seed_locked(t);
-        pool_rerank_from_heat_locked(t);
+        // NOTE: no `pool_rerank_from_heat_locked` here.  Sizing already laid the pool out
+        // (per table, in `alloc_table_locked`); re-running the re-rank at lock time -- after
+        // the graphs and tables recorded the sizing-time geometry -- invalidates the pool
+        // offsets the cold serves read through, and S9a caught it as NaN-contaminated logits
+        // on the frozen arena; that attribution did not survive testing (the NaN persisted without the re-rank) -- the re-rank stays out regardless: laying out the pool is sizing's job, and the sweep only places experts.
     }
     g_static_seed_sweep = false;
 }
@@ -7778,7 +7782,7 @@ void alloc_all_locked() {
     if (!g_alloc_priming) {
         ggml_cuda_slab_extend_all();
     }
-    // Fail-soft / --fit (§3.1 #5, issue #33): the arena is the LOWEST-priority VRAM consumer.  Size it
+    // Fail-soft / --fit (Â§3.1 #5, issue #33): the arena is the LOWEST-priority VRAM consumer.  Size it
     // from what is actually free NOW - after --fit, the compute-graph reserve and the KV cache have all
     // taken theirs - minus the configured reserve for later growth (a bigger ubatch, more context, a
     // second pipeline).  This is why --fit does not need to learn about the arena: the arena yields to
@@ -8681,7 +8685,7 @@ bool moe_cache_preflight(int device, size_t host_expert_bytes, size_t aux_reserv
     // `moe_cache_pending` query key on.  Returning before the recording
     // left `expected == 0`, so the gate answered "complete" on the FIRST registered table (sizing the arena for
     // one table of 120) and the query answered "no opinion", which is what a `tables=0` census looked like
-    // even though every table registered (`MEASUREMENTS.md` §16).
+    // even though every table registered (`MEASUREMENTS.md` Â§16).
     //
     // WIP moe-upload-overlap: remember the per-device host-expert bytes so the deferred arena sizing can
     // wait until every host table has registered (see `moe_cache_tables_complete_locked`).  Recorded for
