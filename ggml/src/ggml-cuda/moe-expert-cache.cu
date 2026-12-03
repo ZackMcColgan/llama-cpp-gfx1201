@@ -1262,7 +1262,8 @@ int64_t                             g_seed_placed_tables   = 0;   // a covering 
 // none (no partial triplets; `triplet_mismatch_locked` counts violations).  With the env unset
 // every S2 path is inert and behaviour is exactly the pre-S2 cache.
 bool                                g_static_arena    = false;   // GGML_MOE_STATIC_ARENA=1
-bool                                g_arena_locked    = false;   // latched at the end of alloc_all_locked
+bool                                g_arena_locked    = false;   // latched by static_try_lock_locked
+bool                                g_static_seed_sweep = false; // true only inside the lock-time seed sweep
 int                                 g_seed_heat_pct   = 100;     // MOE_EXPERT_SEED_HEAT_PCT (Step 2 blend salvage)
 std::atomic<int64_t>                g_lock_fill_blocks{0};       // demand fills refused by the freeze
 std::atomic<int64_t>                g_lock_evict_blocks{0};      // moe_cache_evict_slab_range refusals
@@ -5933,11 +5934,22 @@ static int layer_min_slots_locked(const table_t & t) {
 static bool layer_seed_floor_ok_locked(const table_t & t) {
     for (const table_t & s : g_tables) {
         if (s.device == t.device && s.layer == t.layer && s.n_experts == t.n_experts &&
-            !heat_seed_above_floor(s)) {
+            (s.arena == nullptr || !heat_seed_above_floor(s))) {
             return false;
         }
     }
     return true;
+}
+
+// How many tables share `t`'s (device, layer, expert-count) group (3 for a gate/up/down layer).
+static int layer_sibling_count_locked(const table_t & t) {
+    int n = 0;
+    for (const table_t & s : g_tables) {
+        if (s.device == t.device && s.layer == t.layer && s.n_experts == t.n_experts) {
+            n++;
+        }
+    }
+    return n;
 }
 
 // M1 Task 09 (S2) acceptance instrumentation: an FNV-1a fingerprint of the whole slot map (arena
@@ -6011,6 +6023,11 @@ static int64_t triplet_mismatch_locked() {
 }
 
 void apply_prefill_seed_locked(table_t & t) {
+    // M1 Task 09 (S2): in static mode the seed never runs inline at sizing -- the unified seed is
+    // applied by the lock-time sweep (`static_seed_sweep_locked`) over the final layout.
+    if (g_static_arena && !g_static_seed_sweep) {
+        return;
+    }
     const bool from_tally = g_prefill_seed;
     if (!g_prefill_seed || t.identity || t.slots <= 0 || t.host == nullptr || !heat_seed_above_floor(t)) {
         return;
@@ -6025,6 +6042,12 @@ void apply_prefill_seed_locked(table_t & t) {
     }
     // M1 Task 09 (S2): layer-uniform seed floor (see `layer_seed_floor_ok_locked`).
     if (g_static_arena && !layer_seed_floor_ok_locked(t)) {
+        return;
+    }
+    // M1 Task 09 (S2): if the heat leg abstained for this layer (no unified rank -- see
+    // `apply_heat_seed_locked`), the tally leg must not seed the layer on its own.
+    if (g_static_arena && !heat_seeded && layer_sibling_count_locked(t) >= 2 &&
+        layer_seed_rank_locked(t, 0) == nullptr) {
         return;
     }
     if (from_tally && (int) t.prefill_count.size() != t.n_experts) {
@@ -6185,6 +6208,11 @@ void apply_prefill_seed_locked(table_t & t) {
 // MOE_EXPERT_CACHE_PREFILL_SEED.  Call it BEFORE `apply_prefill_seed_locked` so the persisted prior
 // wins the (empty-arena) race for slots 0...
 void apply_heat_seed_locked(table_t & t) {
+    // M1 Task 09 (S2): in static mode the seed never runs inline at sizing -- the unified seed is
+    // applied by the lock-time sweep (`static_seed_sweep_locked`) over the final layout.
+    if (g_static_arena && !g_static_seed_sweep) {
+        return;
+    }
     if (!g_heat_on || t.identity || t.slots <= 0 || t.host == nullptr || !t.expert_slot.empty() ||
         !heat_seed_above_floor(t)) {
         return;
@@ -6222,6 +6250,12 @@ void apply_heat_seed_locked(table_t & t) {
     // sibling tables) and the blend cap applies: the heat prior takes `g_seed_heat_pct` of the
     // layer's slots and the prefill tally tops up the rest (`apply_prefill_seed_locked`).
     const std::vector<int32_t> * layer_rank = g_static_arena ? layer_seed_rank_locked(t, 0) : nullptr;
+    if (layer_rank == nullptr && g_static_arena && layer_sibling_count_locked(t) >= 2) {
+        // No unified rank for a multi-table layer (a sibling lacks the prior, or the layer total
+        // is zero): the layer abstains as a whole.  A per-table fallback would seed whichever
+        // siblings happen to have data -- a partial triplet.
+        return;
+    }
     if (layer_rank == nullptr) {
         uint64_t total = 0;
         for (uint32_t v : t.heat) {
@@ -7603,6 +7637,71 @@ static bool moe_win32_query_dxgi_vram(uint64_t * out_budget_bytes, uint64_t * ou
 }
 #endif
 
+// M1 Task 09 (S2): the deferred unified seed sweep.  Runs ONCE, when the lock engages, over the
+// final layout: every table gets its heat leg, its tally top-up leg and its pool re-rank, in
+// registration order -- the same per-table sequence `alloc_table_locked` uses, but at a moment
+// when every sibling's geometry and prior data are final, which is what makes the result
+// layer-uniform.  Caller holds `g_mutex`.
+static void static_seed_sweep_locked() {
+    g_static_seed_sweep = true;
+    for (table_t & t : g_tables) {
+        apply_heat_seed_locked(t);
+        apply_prefill_seed_locked(t);
+        pool_rerank_from_heat_locked(t);
+    }
+    g_static_seed_sweep = false;
+}
+
+// M1 Task 09 (S2): lock engagement.  Called from `moe_cache_pass_end` and `moe_cache_get_stats`
+// (NOT from the sizing pass itself): the first prefill->decode drop and its re-arm cycle run
+// after sizing, and the seed must see the layout they leave behind.  The first pass end after
+// sizing has latched is the earliest moment that layout is final.  Caller holds `g_mutex`.
+static void static_try_lock_locked() {
+    if (!g_static_arena || g_arena_locked || !g_enabled || !g_sized || g_tables.empty()) {
+        return;
+    }
+    static_seed_sweep_locked();
+    g_arena_locked = true;
+    int64_t arena_b = 0;
+    for (const table_t & t : g_tables) {
+        if (t.slots > 0) {
+            arena_b += (int64_t) t.slots * (int64_t) t.expert_bytes;
+        }
+    }
+    const int64_t tm = triplet_mismatch_locked();
+    GGML_LOG_WARN("%s: static arena LOCKED: %zu tables, %.1f MiB resident, slot-map hash %016llx, "
+                  "triplet_mismatch=%lld at lock time\n",
+                  __func__, g_tables.size(), (double) arena_b / (1024.0 * 1024.0),
+                  (unsigned long long) slot_map_hash_locked(), (long long) tm);
+    if (tm > 0) {
+        // Diagnose the seed divergence in the log: which (layer, role, expert) disagrees with
+        // its layer's first table, and whether any sibling group is not a triplet at all.
+        for (const auto & r : g_triplet_mismatch_recs) {
+            GGML_LOG_WARN("%s: triplet mismatch: layer=%d role=%s expert=%d ref_slot=%d slot=%d\n",
+                          __func__, r.layer, r.role.c_str(), r.expert, r.ref_slot, r.slot);
+        }
+        for (const table_t & t : g_tables) {
+            int n_grp = 0;
+            for (const table_t & s : g_tables) {
+                if (s.device == t.device && s.layer == t.layer && s.n_experts == t.n_experts) {
+                    n_grp++;
+                }
+            }
+            bool first_of_group = true;
+            for (const table_t & s : g_tables) {
+                if (s.device == t.device && s.layer == t.layer && s.n_experts == t.n_experts) {
+                    first_of_group = &s == &t;
+                    break;
+                }
+            }
+            if (first_of_group && n_grp != 3) {
+                GGML_LOG_WARN("%s: triplet group layer=%d n_experts=%d has %d tables (expected 3)\n",
+                              __func__, t.layer, t.n_experts, n_grp);
+            }
+        }
+    }
+}
+
 void alloc_all_locked() {
     g_write_seq++;
     if (g_sized) {
@@ -8377,52 +8476,10 @@ void alloc_all_locked() {
     for (table_t & t : g_tables) {
         t.dr_pool_ok = t.slots > 0 && !table_cold_ok(t) && pool_covers_table_peek_locked(t);
     }
-    // M1 Task 09 (S2): sizing and seeding are complete -- the static arena LOCKS here.  From this
-    // point the resident set is frozen: demand fills stop, slab evictions refuse, shrink/release
-    // fail fast and pass-end adaptation never queues a swap.  The fingerprint and the triplet
-    // check are logged at WARN so the freeze state is visible in a server log (llama-server
-    // demotes llama/ggml INFO to trace).
-    if (g_static_arena && g_enabled && !g_tables.empty()) {
-        g_arena_locked = true;
-        int64_t arena_b = 0;
-        for (const table_t & t : g_tables) {
-            if (t.slots > 0) {
-                arena_b += (int64_t) t.slots * (int64_t) t.expert_bytes;
-            }
-        }
-        const int64_t tm = triplet_mismatch_locked();
-        GGML_LOG_WARN("%s: static arena LOCKED: %zu tables, %.1f MiB resident, slot-map hash %016llx, "
-                      "triplet_mismatch=%lld at lock time\n",
-                      __func__, g_tables.size(), (double) arena_b / (1024.0 * 1024.0),
-                      (unsigned long long) slot_map_hash_locked(), (long long) tm);
-        if (tm > 0) {
-            // Diagnose the seed divergence in the log: which (layer, role, expert) disagrees with
-            // its layer's first table, and whether any sibling group is not a triplet at all.
-            for (const auto & r : g_triplet_mismatch_recs) {
-                GGML_LOG_WARN("%s: triplet mismatch: layer=%d role=%s expert=%d ref_slot=%d slot=%d\n",
-                              __func__, r.layer, r.role.c_str(), r.expert, r.ref_slot, r.slot);
-            }
-            for (const table_t & t : g_tables) {
-                int n_grp = 0;
-                for (const table_t & s : g_tables) {
-                    if (s.device == t.device && s.layer == t.layer && s.n_experts == t.n_experts) {
-                        n_grp++;
-                    }
-                }
-                bool first_of_group = true;
-                for (const table_t & s : g_tables) {
-                    if (s.device == t.device && s.layer == t.layer && s.n_experts == t.n_experts) {
-                        first_of_group = &s == &t;
-                        break;
-                    }
-                }
-                if (first_of_group && n_grp != 3) {
-                    GGML_LOG_WARN("%s: triplet group layer=%d n_experts=%d has %d tables (expected 3)\n",
-                                  __func__, t.layer, t.n_experts, n_grp);
-                }
-            }
-        }
-    }
+    // M1 Task 09 (S2): the static lock does NOT engage here -- the first prefill->decode drop
+    // and its re-arm cycle still run after this sizing pass, and the unified seed must see the
+    // layout they leave behind.  Engagement happens in `static_try_lock_locked`, called from
+    // `moe_cache_pass_end` / `moe_cache_get_stats` once sizing has latched.
 }
 
 // wip/flash-next-prefill: one COPY of this device's host expert set, for the transport selector.
@@ -8474,6 +8531,7 @@ int64_t moe_cache_pass_end(int device, void * stream) {
         }
     }
     g_takeover_stale += cleared;
+    static_try_lock_locked();   // M1 Task 09 (S2): engage the lock once sizing has latched (no-op otherwise)
     // M1 Task 09 (S2): while the static arena is locked, pass-end adaptation never queues a
     // residency swap (its commits would rewrite slot maps under the freeze).  Heat OBSERVATION
     // (`moe_cache_heat_observe`, the routing tally) continues -- only the residency mutation is
@@ -8938,6 +8996,7 @@ bool moe_cache_get_stats(int64_t * hits, int64_t * misses, int64_t * arena_bytes
         return false;
     }
     std::lock_guard<std::mutex> lock(g_mutex);
+    static_try_lock_locked();   // M1 Task 09 (S2): backstop lock engagement (no-op once locked)
     int64_t h = 0, m = 0, a = 0;
     for (const table_t & t : g_tables) {
         h += t.hits;
