@@ -1,0 +1,25 @@
+{
+  "sessions": {
+    "off1": {
+      "regime": "fast",
+      "prompt_tps_turn1": 376.20435757602957
+    },
+    "off2": {
+      "regime": "fast",
+      "prompt_tps_turn1": 377.12419879352444
+    }
+  },
+  "verdict": "CONTROL-UNSTABLE",
+  "details": [
+    "turn 1: first divergence at token 0: off1 chose 271 (top2 [271, 248046], margin 4.113029731437564), off2 chose 248046 (top2 [248046, 271], margin 0.8729705512523651)",
+    "turn 2: first divergence at token 0: off1 chose 271 (top2 [271, 318], margin 3.232071816921234), off2 chose 248046 (top2 [248046, 271], margin 0.8729705512523651)",
+    "turn 3: first divergence at token 0: off1 chose 271 (top2 [271, 248046], margin 0.16415691375732422), off2 chose 248046 (top2 [248046, 271], margin 0.8729705512523651)",
+    "turn 1 off2: pred_n == 1 anomaly",
+    "turn 1: divergence is not an in-margin top-2 swap",
+    "turn 2 off2: pred_n == 1 anomaly",
+    "turn 2: divergence is not an in-margin top-2 swap",
+    "turn 3 off1: logits_finite is false",
+    "turn 3 off2: pred_n == 1 anomaly",
+    "turn 3: divergence is not an in-margin top-2 swap"
+  ]
+}
