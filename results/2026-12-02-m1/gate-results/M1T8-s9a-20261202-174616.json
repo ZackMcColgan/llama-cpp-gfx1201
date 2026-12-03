@@ -1,0 +1,14 @@
+﻿{
+    "work_order":  "M1T8",
+    "step_id":  "s9a",
+    "git_sha":  "cdd58bc42fd6923ec893c2f52c1e2b7d400e8f35",
+    "pre_vram_mib":  2829,
+    "script":  "C:\\AI\\rdna-spike\\llama.cpp\\scripts\\smoke-s9a.ps1",
+    "args":  "-OutDir C:\\AI\\rdna-spike\\llama.cpp\\results\\2026-12-02-m1\\s9a-coldring",
+    "exit_code":  -2,
+    "elapsed_s":  1800,
+    "verdict":  "TIMEOUT",
+    "strata_restarted_healthy":  true,
+    "log":  "C:\\Users\\zackm\\gate-results\\M1T8-s9a-20261202-174616.log",
+    "timestamp":  "20261202-174616"
+}

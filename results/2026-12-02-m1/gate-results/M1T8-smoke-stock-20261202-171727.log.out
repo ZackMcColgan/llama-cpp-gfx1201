@@ -1,0 +1,7 @@
+ENVCHECK GGML_MOE_COLD_RING=[] MOE_HOST_POOL_MIB=[]
+m1stock turn1 pred_n= tg= pp= hash=
+m1stock turn2 pred_n= tg= pp= hash=
+m1stock turn3 pred_n=97 tg=3.68 pp=1.7 hash=F0F251D796
+=== server log evidence (C:\Users\zackm\arenafix-m1stock.err) ===
+0.05.873.002 W report_host_expert_placement: host experts: pinned 0.0 MiB of 24600.0 MiB (cap 15567.2 MiB), pageable 24600.0 MiB, 144/144 pool sources registered; auto -> a pinned per-EXPERT pool of 15567.2 MiB of 24600.0 MiB: the arena's complement, plus mirrored residents while capacity lasts
+M1_SMOKE_DONE tag=m1stock

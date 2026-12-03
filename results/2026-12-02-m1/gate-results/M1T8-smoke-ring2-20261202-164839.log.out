@@ -1,0 +1,9 @@
+ENVCHECK GGML_MOE_COLD_RING=[1] MOE_HOST_POOL_MIB=[0]
+m1ring2 turn1 pred_n= tg= pp= hash=
+m1ring2 turn2 pred_n= tg= pp= hash=
+m1ring2 turn3 pred_n=97 tg=3.63 pp=1.6 hash=F0F251D796
+=== server log evidence (C:\Users\zackm\arenafix-m1ring2.err) ===
+0.00.889.135 W plan_host_expert_placement: host_pool=DISABLED (0.0 MiB): MOE_HOST_POOL_MIB=0 / GGML_MOE_COLD_RING fence active -- the pinned host expert pool stays at zero bytes and every loader pool-enable/budget call is a no-op
+0.06.175.987 W report_host_expert_placement: host experts: pinned 0.0 MiB of 24600.0 MiB (cap 15492.6 MiB), pageable 24600.0 MiB, 144/144 pool sources registered; auto -> a pinned per-EXPERT pool of 15492.6 MiB of 24600.0 MiB: the arena's complement, plus mirrored residents while capacity lasts
+0.09.071.673 W moe_cold_ring_init: cold_ring=256.0 MiB (4 x 64.0 MiB) pinned host staging ring allocated (hipHostMalloc, DMA staging source for hipMemcpyAsync into VRAM) + 4096 B header/control page; total pinned 256.0 MiB
+M1_SMOKE_DONE tag=m1ring2

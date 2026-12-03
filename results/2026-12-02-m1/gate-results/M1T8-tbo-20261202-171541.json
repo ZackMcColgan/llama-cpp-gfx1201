@@ -1,0 +1,14 @@
+﻿{
+    "work_order":  "M1T8",
+    "step_id":  "tbo",
+    "git_sha":  "cdd58bc42fd6923ec893c2f52c1e2b7d400e8f35",
+    "pre_vram_mib":  2829,
+    "script":  "C:\\Users\\zackm\\m1-tbo.ps1",
+    "args":  "",
+    "exit_code":  null,
+    "elapsed_s":  84,
+    "verdict":  "RAN",
+    "strata_restarted_healthy":  true,
+    "log":  "C:\\Users\\zackm\\gate-results\\M1T8-tbo-20261202-171541.log",
+    "timestamp":  "20261202-171541"
+}

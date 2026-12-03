@@ -1,0 +1,14 @@
+﻿{
+    "work_order":  "M1T8",
+    "step_id":  "smoke-ring",
+    "git_sha":  "0fc9c8a6af01b887176ab68909437d85eaa2bcdd",
+    "pre_vram_mib":  2829,
+    "script":  "C:\\Users\\zackm\\m1-smoke.ps1",
+    "args":  "-Tag m1ring",
+    "exit_code":  null,
+    "elapsed_s":  1397,
+    "verdict":  "RAN",
+    "strata_restarted_healthy":  true,
+    "log":  "C:\\Users\\zackm\\gate-results\\M1T8-smoke-ring-20261202-160953.log",
+    "timestamp":  "20261202-160953"
+}
