@@ -1,0 +1,21 @@
+{
+  "sessions": {
+    "off1": {
+      "regime": "fast",
+      "prompt_tps_turn1": 382.89524908113384
+    },
+    "off2": {
+      "regime": "fast",
+      "prompt_tps_turn1": 380.2397699132806
+    }
+  },
+  "verdict": "CONTROL-UNSTABLE",
+  "details": [
+    "turn 1: first divergence at token 91: off1 chose 41662 (top2 [41662, 11], margin 0.49107179045677185), off2 chose 11 (top2 [11, 41662], margin 0.32436561584472656)",
+    "turn 2: first divergence at token 26: off1 chose 16421 (top2 [16421, 7309], margin 0.2244892120361328), off2 chose 7309 (top2 [7309, 16421], margin 0.25132179260253906)",
+    "turn 3: first divergence at token 26: off1 chose 16421 (top2 [16421, 7309], margin 0.2244892120361328), off2 chose 7309 (top2 [7309, 16421], margin 0.45583730936050415)",
+    "turn 1: divergence is not an in-margin top-2 swap",
+    "turn 2: divergence is not an in-margin top-2 swap",
+    "turn 3: divergence is not an in-margin top-2 swap"
+  ]
+}

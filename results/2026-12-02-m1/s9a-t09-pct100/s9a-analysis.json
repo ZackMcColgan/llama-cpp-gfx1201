@@ -1,0 +1,24 @@
+{
+  "sessions": {
+    "off1": {
+      "regime": "fast",
+      "prompt_tps_turn1": 452.35970986202705
+    },
+    "off2": {
+      "regime": "fast",
+      "prompt_tps_turn1": 450.7814500963936
+    }
+  },
+  "verdict": "CONTROL-UNSTABLE",
+  "details": [
+    "turn 1: identical bytes",
+    "turn 2: identical bytes",
+    "turn 3: identical bytes",
+    "turn 1 off1: logits_finite is false",
+    "turn 1 off2: logits_finite is false",
+    "turn 2 off1: logits_finite is false",
+    "turn 2 off2: logits_finite is false",
+    "turn 3 off1: logits_finite is false",
+    "turn 3 off2: logits_finite is false"
+  ]
+}

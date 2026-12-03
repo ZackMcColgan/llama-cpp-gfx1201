@@ -1,0 +1,86 @@
+0.00.058.265 I srv  llama_server: initializing ...
+0.00.058.279 I cmn  common_param: common_params_print_info: verbosity = 3 (adjust with the `-lv N` CLI arg)
+0.00.267.844 W srv  server_setup: security: no API key is set and CORS allows all origins (see https://github.com/ggml-org/llama.cpp/pull/25655)
+0.00.285.772 I srv    load_model: loading model 'C:\AI\Strata-data\models\gyro-Gyro-S\Signal-2-Flash-Next-Gyro-S-TQ1_0.gguf'
+0.00.985.865 W llama_model_loader: tensor overrides to CPU are used with mmap enabled - consider using --load-mode none for better performance
+0.05.989.974 W ggml_backend_cuda_host_map_buffer_type_alloc_buffer: host expert master is not file-mapped (load mode without mmap); the set is held as a pageable copy instead of being read from disk on demand
+0.05.990.314 W report_host_expert_placement: host experts: pinned 0.0 MiB of 24600.0 MiB (cap 14674.8 MiB), pageable 24600.0 MiB, 144/144 pool sources registered; auto -> a pinned per-EXPERT pool of 14674.8 MiB of 24600.0 MiB: the arena's complement, plus mirrored residents while capacity lasts
+0.05.996.230 W moe_cache_preflight: auto arena on device 0 would be 4295.9 MiB (free 8903.9 - reserve 1024.0 - aux 3584.0) < floor 4428.0 MiB (host experts 24600.0 MiB); disabling the MoE expert cache for this run -- a starved arena is slower than the CPU expert path.  Set MOE_EXPERT_CACHE_MIB=0 to silence, or free VRAM / lower MOE_EXPERT_CACHE_RESERVE_MIB=1024.
+0.06.052.300 I common_draft_reserve_estimate: draft reserve estimate for 'C:\AI\rdna-spike\models\mtp-Qwen3.8-Flash-Next-draft.gguf': weights 2562 + kv 57 (1 x 1 layers, 2 kv heads, 256/256 head dims, indexer no) + compute 768 + slack 192 = 3579 MiB (n_ctx 131072, kv cells 65792, MTP draft window)
+0.06.052.322 W common_init_result: slab draft reserve derived from 'C:\AI\rdna-spike\models\mtp-Qwen3.8-Flash-Next-draft.gguf': draft CONTEXT 1017 MiB (kv 57 + compute 768 + slack 192); the draft's 2562 MiB of weights are loaded BEFORE this slab and are measured from the free VRAM instead of reserved.  The reserve is headroom + this.
+0.06.052.508 W moe_cache_preflight: auto cache preflight: device 0 projected arena 6862.5 MiB (free 8903.9 - reserve 1024.0 - aux 1017.4) >= floor 4428.0 MiB (host experts 24600.0 MiB); the earlier decline is overturned by the derived draft reserve and the MoE expert cache is ON
+0.06.052.579 I common_speculative_load_model: loading draft model 'C:\AI\rdna-spike\models\mtp-Qwen3.8-Flash-Next-draft.gguf'
+0.08.836.234 W resolve_fused_ops: derived kq mask flash attention was not used in the probe graph, set to disabled
+0.08.836.240 W resolve_fused_ops: derived kq mask flash attention not supported, set to disabled
+0.08.836.243 W resolve_fused_ops: note: the derived kq mask is implemented by the MMA and the tile flash attention kernels; it is disabled here because neither served this graph (or the node did not reach the GPU)
+0.09.162.960 W SLAB_INIT dev=0 dxgi_budget=15419.5 MiB dxgi_usage=8855.5 MiB target=14907.5 MiB free_cuda=4389.8 MiB margin=512.0 MiB aux=1017.4 MiB want=4736.0 MiB w=768.0 MiB stage=576.0 MiB scratch=64.0 MiB mapped=4736.0 MiB arena=3904.0 MiB chunk=64.0 MiB
+0.09.162.983 W ggml_cuda_slab_init_locked: device 0: slab 4.62 GiB (chunk 64.0 MiB): work 0.75 GiB + arena 3.88 GiB (1.87 GiB reserve, 10.00 GiB VA spare for `ggml_cuda_slab_extend`; transport region pending (above the narrow floor))
+0.09.197.347 I cmn          init: llama threadpool init, n_threads = 8
+0.09.211.781 W alloc_all_locked: device 0: slab-backed cache budget=3904.0 MiB (slab_arena_available=3904.0 MiB)
+0.09.212.051 E alloc_all_locked: auto arena 3891.8 MiB is below the floor (4428.0 MiB: MOE_EXPERT_CACHE_MIN_MIB=0, _MIN_RES_PCT=18 of 24600.0 MiB host experts) -- too late to disable the cache safely (the graphs already reference the tables), so continuing with the small arena. Restart with MOE_EXPERT_CACHE_MIB=0 for the CPU expert path, or lower the floor.
+0.09.212.060 W alloc_all_locked: MoE expert cache (auto): arena 3891.8 MiB of 24600.0 MiB host experts (15.8% residency).  MOE_EXPERT_CACHE_MIB=0 disables the cache; set a positive value to size it explicitly.
+0.09.212.065 W alloc_all_locked: auto arena residency is only 15.8% -- a small arena is measured SLOWER than the CPU expert path (MTP especially).  Set MOE_EXPERT_CACHE_MIB=0 to use the CPU path, or free VRAM / raise MOE_EXPERT_CACHE_RESERVE_MIB=1024 to hold more experts.
+0.09.249.132 W pool_ram_cap_locked: Windows WDDM shared (aperture) ceiling: 14054 MiB free (2293/16347 MiB resident/cap) minus 3584 MiB headroom (MOE_HOST_POOL_WDDM_HEADROOM_MIB) -> capping host pool at 10470 MiB
+0.09.249.160 W pool_report_layout_once_locked: host pool layout (RESOLVED, first table): 217/512 slots = 42.4 % coverage -> a COMPLEMENT of the arena (a sub-complement budget); the arena exchange is ENGAGED for it.  Budget: a DERIVED budget of 14674.8 MiB (the loader's `-lme auto` resolution), scaled by 0.713 by MOE_HOST_POOL_RAM_PCT 85 % of MemAvailable.
+0.27.755.958 W moe_cache_evict_slab_range: evicted 1027.2 MiB of arena tables from the taken slab chunks (arena now 2867.4 MiB; 38 table(s) stood down until the compute-buffer drop re-arms them)
+0.27.757.788 I srv    load_model: initializing, n_slots = 4, n_ctx_slot = 131072, kv_unified = 'true'
+0.27.757.945 I srv    load_model: KV admission: on, reserve = 32768 cells/request, unified = true
+0.27.757.952 I srv    load_model: prefill admission: fair share = on, chunk = n_ubatch, skew = 1, duty = 16, no-decode = n_batch
+0.27.789.007 I srv          init: tool text: 33 special-token strings are kept as text in tool results and tool-call arguments, 27 in assistant text
+0.27.789.034 W srv          init: chat template supports preserving reasoning, it is enabled by default (may use more tokens, disable via --no-reasoning-preserve)
+0.27.789.737 I srv  server_run_i: model loaded
+0.27.789.912 I srv  server_on_li: listening on http://127.0.0.1:8099
+0.30.541.921 I slot       select: id  0 | task -1 | selected slot by LRU, n_tokens = 0, t_last = -1
+0.30.542.210 I slot launch_slot_: id  0 | task 0 | processing task, is_child = 0
+0.30.542.403 I srv  park_idle_sl: idle slot parking: on
+0.31.369.227 W h2d_stage_buffer: device 0: no transport region is carved for this pass, so a 0 MiB pipeline buffer cannot be staged and the split takes the serial whole-table upload.  The region is carved when the wide compute view is placed (and is released at every prefill -> decode transition), so this pass is the one before that placement.
+0.31.652.243 W moe_cache_evict_slab_range: evicted 136.8 MiB of arena tables from the taken slab chunks (arena now 2731.0 MiB; 5 table(s) stood down until the compute-buffer drop re-arms them)
+0.32.348.191 W alias_find_checked: ignoring a stale MoE-cache alias (table device 0 layer 0 role blk.0.ffn_gate_exps.weight, op device 0 layer 0); 1 refused so far
+0.44.347.050 I slot print_timing: id  0 | task 0 | prompt processing, n_tokens =   4096, progress = 0.08, t =  13.36 s / 306.65 tokens per second
+0.55.776.393 I slot print_timing: id  0 | task 0 | prompt processing, n_tokens =   8192, progress = 0.16, t =  25.05 s / 327.04 tokens per second
+1.04.700.990 I slot print_timing: id  0 | task 0 | prompt processing, n_tokens =  12288, progress = 0.24, t =  33.97 s / 361.72 tokens per second
+1.05.432.977 W moe_cache_evict_slab_range: evicted 55.5 MiB of arena tables from the taken slab chunks (arena now 2675.6 MiB; 2 table(s) stood down until the compute-buffer drop re-arms them)
+1.13.757.010 I slot print_timing: id  0 | task 0 | prompt processing, n_tokens =  16384, progress = 0.33, t =  43.02 s / 380.84 tokens per second
+1.23.133.341 I slot print_timing: id  0 | task 0 | prompt processing, n_tokens =  20480, progress = 0.41, t =  52.40 s / 390.83 tokens per second
+1.32.848.572 I slot print_timing: id  0 | task 0 | prompt processing, n_tokens =  24576, progress = 0.49, t =  62.11 s / 395.66 tokens per second
+1.42.851.477 I slot print_timing: id  0 | task 0 | prompt processing, n_tokens =  28672, progress = 0.57, t =  72.12 s / 397.55 tokens per second
+1.53.100.608 I slot print_timing: id  0 | task 0 | prompt processing, n_tokens =  32768, progress = 0.65, t =  82.37 s / 397.84 tokens per second
+2.03.371.488 I slot print_timing: id  0 | task 0 | prompt processing, n_tokens =  36864, progress = 0.73, t =  92.64 s / 397.92 tokens per second
+2.13.836.374 I slot print_timing: id  0 | task 0 | prompt processing, n_tokens =  40960, progress = 0.81, t = 103.10 s / 397.28 tokens per second
+2.24.495.623 I slot print_timing: id  0 | task 0 | prompt processing, n_tokens =  45056, progress = 0.89, t = 113.77 s / 396.04 tokens per second
+2.29.484.782 I slot print_timing: id  0 | task 0 | prompt processing, n_tokens =  46288, progress = 0.92, t = 118.63 s / 390.18 tokens per second
+2.30.272.035 W moe_cache_evict_slab_range: evicted 81.2 MiB of arena tables from the taken slab chunks (arena now 2594.5 MiB; 3 table(s) stood down until the compute-buffer drop re-arms them)
+2.40.494.273 I slot print_timing: id  0 | task 0 | prompt processing, n_tokens =  50380, progress = 1.00, t = 129.76 s / 388.26 tokens per second
+2.41.297.076 W moe_cache_rearm_layer_locked: layer 47 re-armed uniformly at 68 slots (the sizing pass had 80): the arena is smaller than it was then
+2.41.297.093 W moe_cache_rearm: re-armed 51 stood-down expert-cache tables after a compute-buffer drop (0 stood down: the arena could not hold the layer uniformly; 0 layer(s) settled UP to the arena the drop returned) (arena now 3879.8 MiB)
+2.50.589.116 I slot print_timing: id  0 | task 0 | n_gen =    101, tg =  11.83 t/s, tg_3s =  11.94 t/s
+2.52.611.755 I slot print_timing: id  0 | task 0 | prompt eval time =  131586.90 ms / 50384 tokens (    2.61 ms per token,   382.90 tokens per second)
+2.52.611.763 I slot print_timing: id  0 | task 0 |        eval time =   10474.68 ms /   128 tokens (   82.48 ms per token,    12.12 tokens per second)
+2.52.611.764 I slot print_timing: id  0 | task 0 |       total time =  142061.59 ms / 50512 tokens
+2.52.611.765 I slot print_timing: id  0 | task 0 |    graphs reused =         19
+2.52.611.766 I slot print_timing: id  0 | task 0 |   graph reallocs =         13    /     0        (same size) / (changed size)
+2.52.611.991 I slot print_timing: id  0 | task 0 | draft acceptance = 0.85227 (   75 accepted /    88 generated), mean len =  3.14
+2.52.685.794 I slot print_timing: id  0 | task 0 |   MoE arena = 0.5288 (119561 hit / 226080 reaches this turn), arena 3879.8 MiB
+2.52.687.873 I slot      release: id  0 | task 0 | stop processing: n_tokens = 50511, truncated = 0
+2.52.890.768 I slot       select: id  0 | task -1 | selected slot by LCP similarity, f_sim_best = 1.000 (> 0.100 thold), f_keep = 0.997
+2.52.890.989 I slot launch_slot_: id  0 | task 67 | processing task, is_child = 0
+2.59.517.694 I slot print_timing: id  0 | task 67 | n_gen =    101, tg =  15.55 t/s, tg_3s =  15.69 t/s
+3.01.625.531 I slot print_timing: id  0 | task 67 | prompt eval time =     187.05 ms /     4 tokens (   46.76 ms per token,    21.38 tokens per second)
+3.01.625.566 I slot print_timing: id  0 | task 67 |        eval time =    8541.34 ms /   128 tokens (   67.25 ms per token,    14.87 tokens per second)
+3.01.625.569 I slot print_timing: id  0 | task 67 |       total time =    8728.39 ms /   132 tokens
+3.01.625.570 I slot print_timing: id  0 | task 67 |    graphs reused =         35
+3.01.625.571 I slot print_timing: id  0 | task 67 |   graph reallocs =         16    /     0        (same size) / (changed size)
+3.01.625.576 I slot print_timing: id  0 | task 67 | draft acceptance = 0.80220 (   73 accepted /    91 generated), mean len =  3.03
+3.01.625.595 I slot print_timing: id  0 | task 67 |   MoE arena = 0.5914 (142238 hit / 240510 reaches this turn), arena 3879.8 MiB
+3.01.626.640 I slot      release: id  0 | task 67 | stop processing: n_tokens = 50511, truncated = 0
+3.01.774.536 I slot       select: id  0 | task -1 | selected slot by LCP similarity, f_sim_best = 1.000 (> 0.100 thold), f_keep = 0.997
+3.01.774.593 I slot launch_slot_: id  0 | task 123 | processing task, is_child = 0
+3.08.475.843 I slot print_timing: id  0 | task 123 | n_gen =    100, tg =  15.20 t/s, tg_3s =  15.35 t/s
+3.10.208.387 I slot print_timing: id  0 | task 123 | prompt eval time =     185.48 ms /     4 tokens (   46.37 ms per token,    21.57 tokens per second)
+3.10.208.395 I slot print_timing: id  0 | task 123 |        eval time =    8244.52 ms /   128 tokens (   64.92 ms per token,    15.40 tokens per second)
+3.10.208.396 I slot print_timing: id  0 | task 123 |       total time =    8430.00 ms /   132 tokens
+3.10.208.397 I slot print_timing: id  0 | task 123 |    graphs reused =         54
+3.10.208.397 I slot print_timing: id  0 | task 123 |   graph reallocs =         18    /     0        (same size) / (changed size)
+3.10.208.403 I slot print_timing: id  0 | task 123 | draft acceptance = 0.83333 (   70 accepted /    84 generated), mean len =  3.26
+3.10.208.422 I slot print_timing: id  0 | task 123 |   MoE arena = 0.6296 (144177 hit / 228990 reaches this turn), arena 3879.8 MiB
+3.10.209.461 I slot      release: id  0 | task 123 | stop processing: n_tokens = 50511, truncated = 0
