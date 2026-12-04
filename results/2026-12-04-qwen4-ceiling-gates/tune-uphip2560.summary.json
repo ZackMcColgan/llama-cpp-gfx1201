@@ -1,0 +1,15 @@
+﻿{
+    "tag":  "uphip2560",
+    "mode":  "freshreps",
+    "cache_mib":  2560,
+    "nmax":  2,
+    "ncmoe":  40,
+    "exe":  "C:\\AI\\stock-llamacpp-src\\build\\bin\\llama-server.exe",
+    "turns":  0,
+    "finite_all":  true,
+    "nprob_min":  2147483647,
+    "verdict":  "FAIL",
+    "fresh_decode_tps":  null,
+    "fresh_acceptance":  null,
+    "fresh_prompt_tps":  null
+}
