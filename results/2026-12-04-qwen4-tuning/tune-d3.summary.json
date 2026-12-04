@@ -1,0 +1,44 @@
+﻿{
+    "tag":  "d3",
+    "mode":  "freshreps",
+    "arena_mib_req":  9216,
+    "pool_mib_req":  8800,
+    "nmax":  3,
+    "ncmoe":  48,
+    "model":  "Qwen4-35B-A3B-Q4_K_M.gguf",
+    "turns":  2,
+    "finite_all":  true,
+    "nprob_min":  512,
+    "verdict":  "PASS",
+    "std_prompt_tps":  null,
+    "std_decode_steady_tps":  null,
+    "fresh_decode_tps":  26.32,
+    "fresh_acceptance":  0.8479,
+    "fresh_prompt_tps":  645.8,
+    "arena_init_mib":  null,
+    "arena_of_mib":  null,
+    "residency_pct":  null,
+    "arena_steady_mib":  7198.1,
+    "evict_mib_total":  3468,
+    "evict_events":  9,
+    "pool_slots":  "151/256",
+    "pool_coverage_pct":  59,
+    "turn_arena_rates":  [
+                             {
+                                 "rate":  0.9644,
+                                 "hit":  566487,
+                                 "reaches":  587376
+                             },
+                             {
+                                 "rate":  0.9524,
+                                 "hit":  1073450,
+                                 "reaches":  1127112
+                             }
+                         ],
+    "stats_lines":  [
+
+                    ],
+    "host_update_lines":  [
+
+                          ]
+}

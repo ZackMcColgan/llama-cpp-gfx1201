@@ -1,0 +1,54 @@
+﻿{
+    "tag":  "iq4auto",
+    "mode":  "full",
+    "arena_mib_req":  0,
+    "pool_mib_req":  0,
+    "nmax":  2,
+    "ncmoe":  48,
+    "model":  "Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf",
+    "turns":  4,
+    "finite_all":  true,
+    "nprob_min":  256,
+    "verdict":  "PASS",
+    "std_prompt_tps":  862.0580359219708,
+    "std_decode_steady_tps":  31.75,
+    "fresh_decode_tps":  26.55,
+    "fresh_acceptance":  0.866,
+    "fresh_prompt_tps":  710.3,
+    "arena_init_mib":  6695,
+    "arena_of_mib":  16640,
+    "residency_pct":  40.2,
+    "arena_steady_mib":  6446.4,
+    "evict_mib_total":  3739.9,
+    "evict_events":  8,
+    "pool_slots":  "167/256",
+    "pool_coverage_pct":  65.2,
+    "turn_arena_rates":  [
+                             {
+                                 "rate":  0.8787,
+                                 "hit":  240423,
+                                 "reaches":  273600
+                             },
+                             {
+                                 "rate":  0.8425,
+                                 "hit":  253994,
+                                 "reaches":  301464
+                             },
+                             {
+                                 "rate":  0.8805,
+                                 "hit":  264590,
+                                 "reaches":  300504
+                             },
+                             {
+                                 "rate":  0.874,
+                                 "hit":  1282298,
+                                 "reaches":  1467120
+                             }
+                         ],
+    "stats_lines":  [
+
+                    ],
+    "host_update_lines":  [
+
+                          ]
+}

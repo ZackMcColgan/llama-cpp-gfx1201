@@ -1,0 +1,35 @@
+﻿{
+    "tag":  "stkvk2560",
+    "mode":  "freshreps",
+    "arena_mib_req":  0,
+    "pool_mib_req":  0,
+    "nmax":  2,
+    "ncmoe":  40,
+    "model":  "Qwen4-35B-A3B-Q4_K_M.gguf",
+    "turns":  2,
+    "finite_all":  true,
+    "nprob_min":  512,
+    "verdict":  "PASS",
+    "std_prompt_tps":  null,
+    "std_decode_steady_tps":  null,
+    "fresh_decode_tps":  13.35,
+    "fresh_acceptance":  0.905,
+    "fresh_prompt_tps":  161,
+    "arena_init_mib":  null,
+    "arena_of_mib":  null,
+    "residency_pct":  null,
+    "arena_steady_mib":  null,
+    "evict_mib_total":  0,
+    "evict_events":  0,
+    "pool_slots":  null,
+    "pool_coverage_pct":  null,
+    "turn_arena_rates":  [
+
+                         ],
+    "stats_lines":  [
+
+                    ],
+    "host_update_lines":  [
+
+                          ]
+}
