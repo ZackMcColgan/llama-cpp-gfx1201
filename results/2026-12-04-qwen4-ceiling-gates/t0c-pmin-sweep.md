@@ -40,3 +40,29 @@ scripts/smoke-s9a.ps1 + smoke-s9a-analyze.py were brought onto this branch (comm
 | t0c-s-p005-n4 | 0.05 | 4 | 1.9815 | 1.5744 | 10.272 | 16.17 | 0.2899 | 682.4 |
 
 Top-2 cells advancing to paired controls: t0c-s-p070-n3, t0c-s-p050-n4. Screen baseline anchor (t0c-s-p070-n2) vs the banked winner figure 28.4 tok/s is read from the table above.
+
+## Paired controls - candidate 1: p-min 0.70 / n-max 3 (vs baseline 0.70 / n-max 2)
+
+Interleaved A-B-A-B-A-B-A-B-A-B suite runs (5 pairs), ratio-of-means over 25 turns per arm, computed from the banked turns files (turns-t0c-k1-base-a1..a5, turns-t0c-k1-p070-n3-b1..b5):
+
+| arm | decode tok/s | E[L] direct | proposals/step | cycles/s | acceptance |
+|---|---|---|---|---|---|
+| baseline (0.70 / 2) | 24.41 | 1.6758 | 0.7583 | 14.566 | 0.8912 |
+| candidate (0.70 / 3) | 24.39 | 1.7626 | 0.8807 | 13.840 | 0.8659 |
+| delta | -0.08% | +5.2% | +16.1% | -5.0% | -2.5 pp |
+
+Per-pair decode (base/cand): 24.36/24.16, 23.62/24.33, 23.75/24.17, 26.03/24.76, 24.44/24.56. All 50 turns logits_finite = true, n_prob_entries = 256 every turn. Reading: depth 3 at p-min 0.70 mints +5.2% more tokens per cycle and pays -5.0% cycles/s for the wider verify - a wash.
+
+## Identity leg
+
+0 of 5 pairs byte-identical - and the baseline arm is not byte-identical to ITSELF across its five runs (identical config, prompt, seed; five different content hashes per prompt). Each suite run is a fresh server process, and this engine's temp-0 output is not bit-deterministic across restarts (program finding, Task 02: divergence is FP near-tie flipping at margins <= ~0.25). Byte-identity across processes is therefore not an achievable gate for any candidate on this setup, and the tune harness banks content hashes only, so margins cannot be classified from this data. The identity leg is recorded as NOT SATISFIABLE AS SPECIFIED on cross-process runs. It is not the deciding factor: the speed gate already fails.
+
+## Candidate 2: p-min 0.50 / n-max 4 - paired controls NOT RUN
+
+Truncated on the driver's 10:26 CT instruction (owner's onboarding day; engine-downtime cost). It stands on its screen number only: 20.60 tok/s (E[L] 1.8182, proposals/step 1.1719) - below the 29.8 gate line on its face.
+
+## Verdict - NO WINNER; kill outcome for the p-min lever
+
+- Gate: no cell clears it. The only fully-paired candidate nets 24.39 tok/s vs the required >= 29.8 (-0.08% vs its own paired baseline). serve-qwen4-v5.bat is UNCHANGED (p-min 0.70 / n-max 2); production was restored on it 10:34 CT (WMI launch, /health ok; proof turn returned exactly "t0c restore ok", finish=stop).
+- The hypothesis is falsified with the engagement proof running in the intended direction: proposals/step rose monotonically as p-min dropped in all three rows (0.90 -> 1.98 max), but acceptance fell faster (0.90 -> 0.29 at the extreme), E[L] never exceeded 1.8963 in any cell, and cycles/s paid for every wider verify. The pruned sub-0.70 proposal mass was mostly tokens the target rejects anyway.
+- Program constant: E[L] = 1.842 (gate 1) stands per the kill rule. Tonight's paired baseline arms measured E[L] = 1.6758 in the late regime; regime variance on this box tonight was wide (prompt 416-825 tok/s across identical-config runs), so cross-regime absolutes (the 28.4 tuning figure vs the 24.41 paired baseline) are not comparable - the gate was judged on the paired arms, as designed.
