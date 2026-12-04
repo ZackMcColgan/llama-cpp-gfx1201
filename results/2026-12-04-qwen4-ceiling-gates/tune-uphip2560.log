@@ -1,0 +1,18 @@
+2026-12-04 05:46:09 starting server tag=uphip2560 cache_mib=2560 nmax=2 ncmoe=40 exe=C:\AI\stock-llamacpp-src\build\bin\llama-server.exe
+2026-12-04 05:46:09 args: -m C:\AI\models\Qwen4-35B-A3B\Qwen4-35B-A3B-Q4_K_M.gguf -md C:\AI\models\Qwen4-35B-A3B\mtp-Qwen4-35B-A3B-Q4_K_M.gguf --spec-type draft-mtp --spec-draft-n-max 2 --spec-draft-p-min 0.70 -ngl 99 -ncmoe 40 --moe-cache-mib 2560 -c 131072 -ctk q8_0 -ctv q4_0 -fa on --mmproj C:\AI\models\Qwen4-35B-A3B\mmproj-Qwen4-35B-A3B-BF16.gguf -ot per_layer_token_embd=CPU --port 8099 --host 127.0.0.1
+2026-12-04 05:46:12 uphip2560 NOSTART exited=True
+2026-12-04 05:46:12 TUNE_DONE tag=uphip2560 verdict=FAIL reason=NOSTART
+2026-12-04 05:47:38 starting server tag=uphip2560 cache_mib=2560 nmax=2 ncmoe=40 exe=C:\AI\stock-llamacpp-src\build\bin\llama-server.exe
+2026-12-04 05:47:38 args: -m C:\AI\models\Qwen4-35B-A3B\Qwen4-35B-A3B-Q4_K_M.gguf -md C:\AI\models\Qwen4-35B-A3B\mtp-Qwen4-35B-A3B-Q4_K_M.gguf --spec-type draft-mtp --spec-draft-n-max 2 --spec-draft-p-min 0.70 -ngl 99 -ncmoe 40 --moe-cache-mib 2560 -c 131072 -ctk q8_0 -ctv q4_0 -fa on --mmproj C:\AI\models\Qwen4-35B-A3B\mmproj-Qwen4-35B-A3B-BF16.gguf -ot per_layer_token_embd=CPU --port 8099 --host 127.0.0.1
+2026-12-04 05:47:41 uphip2560 NOSTART exited=True
+2026-12-04 05:47:41 TUNE_DONE tag=uphip2560 verdict=FAIL reason=NOSTART
+2026-12-04 05:49:17 starting server tag=uphip2560 cache_mib=2560 nmax=2 ncmoe=40 exe=C:\AI\stock-llamacpp-src\build\bin\llama-server.exe
+2026-12-04 05:49:17 args: -m C:\AI\models\Qwen4-35B-A3B\Qwen4-35B-A3B-Q4_K_M.gguf -md C:\AI\models\Qwen4-35B-A3B\mtp-Qwen4-35B-A3B-Q4_K_M.gguf --spec-type draft-mtp --spec-draft-n-max 2 --spec-draft-p-min 0.70 -ngl 99 -ncmoe 40 --moe-cache-mib 2560 -c 131072 -ctk q8_0 -ctv q4_0 -fa on --mmproj C:\AI\models\Qwen4-35B-A3B\mmproj-Qwen4-35B-A3B-BF16.gguf -ot per_layer_token_embd=CPU --port 8099 --host 127.0.0.1
+2026-12-04 05:49:41 server healthy after 24s
+2026-12-04 05:49:49 fresh1 HTTP_ERROR The underlying connection was closed: A connection that was expected to be kept alive was closed by the server.
+2026-12-04 05:49:51 TUNE_DONE tag=uphip2560 verdict=FAIL fresh_tg= fresh_acc= fresh_pp=
+2026-12-04 05:51:07 starting server tag=uphip2560 cache_mib=2560 nmax=2 ncmoe=40 exe=C:\AI\stock-llamacpp-src\build\bin\llama-server.exe
+2026-12-04 05:51:07 args: -m C:\AI\models\Qwen4-35B-A3B\Qwen4-35B-A3B-Q4_K_M.gguf -md C:\AI\models\Qwen4-35B-A3B\mtp-Qwen4-35B-A3B-Q4_K_M.gguf --spec-type draft-mtp --spec-draft-n-max 2 --spec-draft-p-min 0.70 -ngl 99 -ncmoe 40 --moe-cache-mib 2560 -c 131072 -ctk q8_0 -ctv q4_0 -fa on --mmproj C:\AI\models\Qwen4-35B-A3B\mmproj-Qwen4-35B-A3B-BF16.gguf -ot per_layer_token_embd=CPU --port 8099 --host 127.0.0.1
+2026-12-04 05:51:34 server healthy after 27s
+2026-12-04 05:58:25 fresh1 HTTP_ERROR The underlying connection was closed: A connection that was expected to be kept alive was closed by the server.
+2026-12-04 05:58:27 TUNE_DONE tag=uphip2560 verdict=FAIL fresh_tg= fresh_acc= fresh_pp=

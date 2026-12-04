@@ -1,0 +1,48 @@
+0.00.063.793 I srv  llama_server: initializing ...
+0.00.063.803 I cmn  common_param: common_params_print_info: verbosity = 3 (adjust with the `-lv N` CLI arg)
+0.00.064.510 W srv  server_setup: security: no API key is set and CORS allows all origins (see https://github.com/ggml-org/llama.cpp/pull/25655)
+0.00.072.720 I srv    load_model: loading model 'C:\AI\models\Qwen4-35B-A3B\Qwen4-35B-A3B-Q4_K_M.gguf'
+0.01.494.953 W llama_model_loader: tensor overrides to CPU are used with mmap enabled - consider using --load-mode none for better performance
+0.18.065.251 I cmn          init: llama threadpool init, n_threads = 8
+0.19.109.513 W ggml_cuda_flash_attn_ext_vec: no FlashAttention vector kernel compiled for K/V types q8_0-q4_0, converting K and V to f16 instead (slow). Add "q8_0-q4_0" to GGML_CUDA_FA_QUANTS to compile it.
+0.22.534.285 I common_speculative_init_result: loading draft model 'C:\AI\models\Qwen4-35B-A3B\mtp-Qwen4-35B-A3B-Q4_K_M.gguf'
+0.23.520.845 W load_hparams: Qwen-VL models require at minimum 1024 image tokens to function correctly on grounding tasks
+0.23.520.851 W load_hparams: if you encounter problems with accuracy, try adding --image-min-tokens 1024
+0.23.520.852 W load_hparams: more info: https://github.com/ggml-org/llama.cpp/issues/16842
+
+0.24.428.848 I srv    load_model: loaded multimodal model, 'C:\AI\models\Qwen4-35B-A3B\mmproj-Qwen4-35B-A3B-BF16.gguf'
+0.24.449.297 I srv    load_model: initializing, n_slots = 4, n_ctx_slot = 131072, kv_unified = 'true'
+0.24.721.493 W srv          init: chat template supports preserving reasoning, it is enabled by default (may use more tokens, disable via --no-reasoning-preserve)
+0.24.721.770 I srv  server_run_i: model loaded
+0.24.722.384 I srv  server_on_li: listening on http://127.0.0.1:8099
+0.27.210.286 I slot       select: id  0 | task -1 | selected slot by LRU, n_tokens = 0, t_last = -1
+0.27.210.535 I slot launch_slot_: id  0 | task 0 | processing task, is_child = 0
+
+rocblaslt error: Cannot read "TensileLibrary_lazy_gfx1201.dat" (or .zlib variant): No error
+
+rocblaslt error: Could not load "TensileLibrary_lazy_gfx1201.dat"
+hipModuleLoad failed: Kernels.so-000-gfx1201.hsaco
+ error: file not found
+hipModuleLoad failed: Kernels.so-000-gfx1201-xnack-.hsaco
+ error: file not found
+hipModuleLoad failed: Kernels.so-000-gfx1201-xnack+.hsaco
+ error: file not found
+2.15.477.118 I slot print_timing: id  0 | task 0 | prompt processing, n_tokens =   2048, progress = 0.05, t = 107.98 s / 18.97 tokens per second
+2.50.048.778 I slot print_timing: id  0 | task 0 | prompt processing, n_tokens =   4096, progress = 0.09, t = 142.75 s / 28.69 tokens per second
+3.09.542.200 I slot print_timing: id  0 | task 0 | prompt processing, n_tokens =   6144, progress = 0.14, t = 162.21 s / 37.88 tokens per second
+3.26.296.317 I slot print_timing: id  0 | task 0 | prompt processing, n_tokens =   8192, progress = 0.19, t = 179.03 s / 45.76 tokens per second
+3.40.750.146 I slot print_timing: id  0 | task 0 | prompt processing, n_tokens =  10240, progress = 0.24, t = 193.45 s / 52.93 tokens per second
+3.57.602.738 I slot print_timing: id  0 | task 0 | prompt processing, n_tokens =  12288, progress = 0.28, t = 210.29 s / 58.43 tokens per second
+4.12.276.749 I slot print_timing: id  0 | task 0 | prompt processing, n_tokens =  14336, progress = 0.33, t = 224.96 s / 63.73 tokens per second
+4.35.158.716 I slot print_timing: id  0 | task 0 | prompt processing, n_tokens =  16384, progress = 0.38, t = 247.80 s / 66.12 tokens per second
+4.53.927.011 I slot print_timing: id  0 | task 0 | prompt processing, n_tokens =  18432, progress = 0.42, t = 266.55 s / 69.15 tokens per second
+5.13.512.350 I slot print_timing: id  0 | task 0 | prompt processing, n_tokens =  20480, progress = 0.47, t = 286.14 s / 71.57 tokens per second
+5.29.984.846 I slot print_timing: id  0 | task 0 | prompt processing, n_tokens =  22528, progress = 0.52, t = 302.57 s / 74.46 tokens per second
+5.51.797.179 I slot print_timing: id  0 | task 0 | prompt processing, n_tokens =  24576, progress = 0.56, t = 324.42 s / 75.75 tokens per second
+6.03.914.830 I slot print_timing: id  0 | task 0 | prompt processing, n_tokens =  26624, progress = 0.61, t = 336.62 s / 79.09 tokens per second
+6.20.154.871 I slot print_timing: id  0 | task 0 | prompt processing, n_tokens =  28672, progress = 0.66, t = 352.84 s / 81.26 tokens per second
+6.31.343.663 I slot print_timing: id  0 | task 0 | prompt processing, n_tokens =  30720, progress = 0.71, t = 364.06 s / 84.38 tokens per second
+6.41.960.906 I slot print_timing: id  0 | task 0 | prompt processing, n_tokens =  32768, progress = 0.75, t = 374.60 s / 87.48 tokens per second
+6.53.321.836 I slot print_timing: id  0 | task 0 | prompt processing, n_tokens =  34816, progress = 0.80, t = 386.02 s / 90.19 tokens per second
+7.04.975.293 I slot print_timing: id  0 | task 0 | prompt processing, n_tokens =  36864, progress = 0.85, t = 397.68 s / 92.70 tokens per second
+7.16.931.227 I slot print_timing: id  0 | task 0 | prompt processing, n_tokens =  38912, progress = 0.89, t = 409.64 s / 94.99 tokens per second
