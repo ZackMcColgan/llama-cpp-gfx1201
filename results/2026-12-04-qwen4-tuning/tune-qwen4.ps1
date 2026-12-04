@@ -2,7 +2,7 @@ param(
  [string]$Tag = 'base',
  [string]$Model = 'C:\AI\models\Qwen4-35B-A3B\Qwen4-35B-A3B-Q4_K_M.gguf',
  [string]$Mtp = 'C:\AI\models\Qwen4-35B-A3B\mtp-Qwen4-35B-A3B-Q4_K_M.gguf',
- [int]$NMax = 2, [int]$Ncmoe = 48,
+ [int]$NMax = 2, [int]$Ncmoe = 48, [double]$PMin = 0.70,
  [int]$ArenaMib = 0, [int]$PoolMib = 0,
  [string]$Mode = 'full',
  [int]$FreshReps = 1, [int]$FreshStart = 1,
@@ -26,7 +26,7 @@ $exe = 'C:\AI\rdna-spike\build\bin\llama-server.exe'
 $errLog = "$outDir\server-$Tag.err.log"
 $outLog = "$outDir\server-$Tag.out.log"
 $sargs = @('-m',$Model)
-if ($Mtp -ne '') { $sargs += @('-md',$Mtp,'--spec-draft-n-max',"$NMax",'--spec-draft-p-min','0.70','--spec-draft-kv-window','16384') }
+if ($Mtp -ne '') { $sargs += @('-md',$Mtp,'--spec-draft-n-max',"$NMax",'--spec-draft-p-min',($PMin.ToString([System.Globalization.CultureInfo]::InvariantCulture)),'--spec-draft-kv-window','16384') }
 $sargs += @('-ngl','99','-ncmoe',"$Ncmoe",'-lme','auto','-c','131072','-ctk','q8_0','-ctv','q4_0','-fa','on','--fit','off','--port','8099','--host','127.0.0.1')
 Log ("starting server tag=$Tag arena_mib=$ArenaMib pool_mib=$PoolMib nmax=$NMax ncmoe=$Ncmoe model=$Model")
 Log ("args: " + ($sargs -join ' '))
@@ -121,19 +121,21 @@ if ($stdRecs.Count -ge 3) {
   for ($i = 2; $i -lt $stdRecs.Count; $i++) { $sn += [double]$stdRecs[$i]['predicted_n']; $sm2 += [double]$stdRecs[$i]['predicted_ms'] }
   if ($sm2 -gt 0) { $stdSteady = [math]::Round($sn / $sm2 * 1000, 2) }
 }
-$freshDecode = $null; $freshAcc = $null; $freshPrompt = $null
+$freshDecode = $null; $freshAcc = $null; $freshPrompt = $null; $freshSteps = $null; $freshProps = $null; $freshEL = $null; $freshCps = $null
 if ($freshRecs.Count -gt 0) {
   $fn = 0.0; $fm = 0.0; $da = 0.0; $dac = 0.0; $fp = 0.0
   foreach ($fr in $freshRecs) { $fn += [double]$fr['predicted_n']; $fm += [double]$fr['predicted_ms']; $da += [double]$fr['draft_n']; $dac += [double]$fr['draft_n_accepted']; $fp += [double]$fr['prompt_per_second'] }
   if ($fm -gt 0) { $freshDecode = [math]::Round($fn / $fm * 1000, 2) }
   if ($da -gt 0) { $freshAcc = [math]::Round($dac / $da, 4) }
   $freshPrompt = [math]::Round($fp / $freshRecs.Count, 1)
+  $fst = 0.0; foreach ($fr in $freshRecs) { $fst += ([double]$fr['predicted_n'] - [double]$fr['draft_n_accepted']) }
+  if ($fst -gt 0) { $freshSteps = [int]$fst; $freshProps = [math]::Round($da / $fst, 4); $freshEL = [math]::Round($fn / $fst, 4); $freshCps = [math]::Round($fst / ($fm / 1000), 3) }
 }
 $pass = $allFinite -and ($minProb -gt 0) -and ($turnCount -gt 0)
-$sum = [ordered]@{tag=$Tag; mode=$Mode; arena_mib_req=$ArenaMib; pool_mib_req=$PoolMib; nmax=$NMax; ncmoe=$Ncmoe; model=[IO.Path]::GetFileName($Model);
+$sum = [ordered]@{tag=$Tag; mode=$Mode; arena_mib_req=$ArenaMib; pool_mib_req=$PoolMib; nmax=$NMax; pmin=$PMin; ncmoe=$Ncmoe; model=[IO.Path]::GetFileName($Model);
   turns=$turnCount; finite_all=$allFinite; nprob_min=$minProb; verdict=$(if ($pass) { 'PASS' } else { 'FAIL' });
   std_prompt_tps=$(if ($stdRecs.Count -gt 0) { $stdRecs[0]['prompt_per_second'] } else { $null });
-  std_decode_steady_tps=$stdSteady; fresh_decode_tps=$freshDecode; fresh_acceptance=$freshAcc; fresh_prompt_tps=$freshPrompt;
+  std_decode_steady_tps=$stdSteady; fresh_decode_tps=$freshDecode; fresh_acceptance=$freshAcc; fresh_prompt_tps=$freshPrompt; fresh_steps=$freshSteps; fresh_proposals_per_step=$freshProps; fresh_el_direct=$freshEL; fresh_cycles_per_sec=$freshCps;
   arena_init_mib=$arenaInit; arena_of_mib=$arenaOf; residency_pct=$residency; arena_steady_mib=$arenaSteady;
   evict_mib_total=[math]::Round($evictTotal, 1); evict_events=$evictCount; pool_slots=$poolSlots; pool_coverage_pct=$poolCov;
   turn_arena_rates=$turnHits; stats_lines=$statsLines; host_update_lines=$hostUpd}
