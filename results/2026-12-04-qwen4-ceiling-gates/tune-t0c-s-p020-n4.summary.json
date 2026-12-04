@@ -1,0 +1,64 @@
+﻿{
+    "tag":  "t0c-s-p020-n4",
+    "mode":  "freshreps",
+    "arena_mib_req":  9216,
+    "pool_mib_req":  0,
+    "nmax":  4,
+    "pmin":  0.2,
+    "ncmoe":  48,
+    "model":  "Qwen4-35B-A3B-Q4_K_M.gguf",
+    "turns":  5,
+    "finite_all":  true,
+    "nprob_min":  256,
+    "verdict":  "PASS",
+    "std_prompt_tps":  null,
+    "std_decode_steady_tps":  null,
+    "fresh_decode_tps":  17.21,
+    "fresh_acceptance":  0.3615,
+    "fresh_prompt_tps":  661.5,
+    "fresh_steps":  767,
+    "fresh_proposals_per_step":  1.8501,
+    "fresh_el_direct":  1.6688,
+    "fresh_cycles_per_sec":  10.315,
+    "arena_init_mib":  null,
+    "arena_of_mib":  null,
+    "residency_pct":  null,
+    "arena_steady_mib":  7102.7,
+    "evict_mib_total":  10254.5,
+    "evict_events":  24,
+    "pool_slots":  "167/256",
+    "pool_coverage_pct":  65.2,
+    "turn_arena_rates":  [
+                             {
+                                 "rate":  0.9298,
+                                 "hit":  509991,
+                                 "reaches":  548520
+                             },
+                             {
+                                 "rate":  0.9142,
+                                 "hit":  1057980,
+                                 "reaches":  1157304
+                             },
+                             {
+                                 "rate":  0.8971,
+                                 "hit":  1498249,
+                                 "reaches":  1670016
+                             },
+                             {
+                                 "rate":  0.9042,
+                                 "hit":  1997879,
+                                 "reaches":  2209584
+                             },
+                             {
+                                 "rate":  0.9027,
+                                 "hit":  1980266,
+                                 "reaches":  2193720
+                             }
+                         ],
+    "stats_lines":  [
+
+                    ],
+    "host_update_lines":  [
+
+                          ]
+}
